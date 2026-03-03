@@ -14,30 +14,32 @@
 
 LOCAL_PATH:= $(call my-dir)
 
-
 include $(CLEAR_VARS)
 
+# 源文件列表
 LOCAL_SRC_FILES := \
-	../decoder_stress_test.cpp \
+    ../src/bit_writer.cpp \
+    ../src/nalu_generator_h264.cpp \
+    ../src/nalu_generator_hevc.cpp \
+    ../src/nalu_generator.cpp \
+    ../src/annexb_parser.cpp \
+    ../src/decoder_context.cpp \
+    ../src/main.cpp \
 
+# 头文件路径
+LOCAL_C_INCLUDES := \
+    $(LOCAL_PATH)/../include \
+    $(LOCAL_PATH)/../ \
 
 LOCAL_LDLIBS := -llog -lmediandk
-# LOCAL_SHARED_LIBRARIES := libbinder libmediandk liblog libmedia libutils
-
-
-LOCAL_C_INCLUDES := \
-	$(LOCAL_PATH)/../ \
-
 
 LOCAL_VENDOR_MODULE := true
 
 LOCAL_CFLAGS += -Wno-multichar -lrt
-# LOCAL_CFLAGS += -DBOARD_RK3399_7_X
-# LOCAL_CFLAGS += -DGENERAL_SYS_10
+LOCAL_CFLAGS += -std=c++11
 
 LOCAL_MODULE_TAGS := optional
 
 LOCAL_MODULE:= decoder_stress_test
 
 include $(BUILD_EXECUTABLE)
-# include $(BUILD_SHARED_LIBRARY)
