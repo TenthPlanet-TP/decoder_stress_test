@@ -7,7 +7,7 @@
  *
  * 运行命令：
  * adb push ../libs/arm64-v8a/decoder_stress_test /data/local/tmp/
- * adb shell /data/local/tmp/decoder_stress_test
+ * adb shell /data/local/tmp/decoder_stress_test -c video/avc -w 1280 -h 720 -i 1000 -t 2 -d 5
  */
 
 #include <media/NdkMediaCodec.h>
@@ -23,6 +23,9 @@
 #include <vector>
 #include <future>
 #include <functional>
+#include <atomic>
+#include <mutex>
+#include <condition_variable>
 
 #define LOG_TAG "DecoderStressTest"
 #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -118,6 +121,113 @@ typedef struct {
     int timeoutCount;
 } ThreadParams;
 
+// ============================================================================
+// BitWriter 类 - 位写入器，支持 Exp-Golomb 编码
+// ============================================================================
+class BitWriter {
+private:
+    std::vector<uint8_t> buffer;
+    uint32_t currentByte = 0;
+    int bitPosition = 7;  // 从最高位开始
+
+public:
+    void writeBit(int bit) {
+        if (bit) currentByte |= (1 << bitPosition);
+        bitPosition--;
+        if (bitPosition < 0) {
+            buffer.push_back(currentByte);
+            currentByte = 0;
+            bitPosition = 7;
+        }
+    }
+
+    void writeBits(uint32_t value, int numBits) {
+        for (int i = numBits - 1; i >= 0; i--) {
+            writeBit((value >> i) & 1);
+        }
+    }
+
+    // 无符号 Exp-Golomb 编码 (ue(v))
+    void writeUE(uint32_t value) {
+        uint32_t code = value + 1;
+        int leadingZeros = 0;
+        while ((code >> (leadingZeros + 1)) != 0) leadingZeros++;
+
+        for (int i = 0; i < leadingZeros; i++) writeBit(0);
+        writeBits(code, leadingZeros + 1);
+    }
+
+    // 有符号 Exp-Golomb 编码 (se(v))
+    void writeSE(int value) {
+        writeUE(value <= 0 ? (uint32_t)(-2 * value) : (uint32_t)(2 * value - 1));
+    }
+
+    void byteAlign() {
+        if (bitPosition != 7) {
+            buffer.push_back(currentByte);
+            currentByte = 0;
+            bitPosition = 7;
+        }
+    }
+
+    void appendByte(uint8_t byte) {
+        byteAlign();
+        buffer.push_back(byte);
+    }
+
+    void appendBytes(const uint8_t* data, size_t len) {
+        byteAlign();
+        buffer.insert(buffer.end(), data, data + len);
+    }
+
+    size_t size() const {
+        return buffer.size();
+    }
+
+    std::vector<uint8_t> getData() {
+        byteAlign();
+        return buffer;
+    }
+
+    void clear() {
+        buffer.clear();
+        currentByte = 0;
+        bitPosition = 7;
+    }
+};
+
+// ============================================================================
+// 解码器上下文 - 用于输入输出分离的双线程模式
+// ============================================================================
+typedef struct {
+    AMediaCodec *codec;
+    TestParams *params;
+    std::atomic<bool> inputDone;
+    std::atomic<bool> outputDone;
+    std::atomic<int> framesSubmitted;
+    std::atomic<int> framesReceived;
+    std::atomic<bool> hasError;
+    std::mutex mutex;
+    std::condition_variable cv;
+} DecoderContext;
+
+// 错误类型枚举
+typedef enum {
+    DECODE_ERROR_NONE = 0,
+    DECODE_ERROR_INVALID_DATA,    // 数据不合法
+    DECODE_ERROR_TIMEOUT,         // 操作超时
+    DECODE_ERROR_CODEC_ERROR,     // 解码器内部错误
+    DECODE_ERROR_DEADLOCK         // 可能的死锁
+} DecodeErrorType;
+
+// 错误统计结构
+struct ErrorStats {
+    std::atomic<int> decodeErrors{0};      // 解码错误
+    std::atomic<int> timeoutErrors{0};     // 超时错误
+    std::atomic<int> codecErrors{0};       // 解码器错误
+    std::atomic<int> deadlockSuspected{0}; // 疑似死锁
+};
+
 // H.264 NALU 类型定义
 #define NALU_TYPE_SLICE    0x01  // Non-IDR slice
 #define NALU_TYPE_IDR      0x05  // IDR slice
@@ -141,218 +251,773 @@ typedef enum {
     FRAME_TYPE_P
 } FrameType;
 
-// 创建输入缓冲区 (模拟 H.264 帧)
-static void create_test_h264_frame(uint8_t *data, size_t size, int frameNum, FrameType frameType) {
-    memset(data, 0, size);
+// ============================================================================
+// H.264 合法帧数据生成函数
+// ============================================================================
 
-    if (size < 5) {
-        return;
+// 生成 H.264 SPS (Sequence Parameter Set)
+static std::vector<uint8_t> generate_sps_h264(int width, int height) {
+    BitWriter bw;
+
+    // profile_idc = 100 (High Profile) - 更好的兼容性
+    bw.writeBits(100, 8);
+    // constraint_set flags - High Profile 的约束标志
+    bw.writeBits(0x00, 8);  // constraint_set0-5_flag = 0
+    // level_idc = 30 (Level 3.0)
+    bw.writeBits(30, 8);
+
+    // seq_parameter_set_id = 0
+    bw.writeUE(0);
+
+    // High Profile 特有字段
+    // chroma_format_idc = 1 (4:2:0)
+    bw.writeUE(1);
+    // bit_depth_luma_minus8 = 0
+    bw.writeUE(0);
+    // bit_depth_chroma_minus8 = 0
+    bw.writeUE(0);
+    // qpprime_y_zero_transform_bypass_flag = 0
+    bw.writeBit(0);
+    // seq_scaling_matrix_present_flag = 0
+    bw.writeBit(0);
+
+    // log2_max_frame_num_minus4 = 0 (frame_num 使用 4 位)
+    bw.writeUE(0);
+
+    // pic_order_cnt_type = 2 (不使用 POC，最简单)
+    bw.writeUE(2);
+
+    // max_num_ref_frames = 1
+    bw.writeUE(1);
+
+    // gaps_in_frame_num_value_allowed_flag = 0
+    bw.writeBit(0);
+
+    // pic_width_in_mbs_minus1
+    bw.writeUE((width / 16) - 1);
+
+    // pic_height_in_map_units_minus1
+    bw.writeUE((height / 16) - 1);
+
+    // frame_mbs_only_flag = 1 (逐行扫描)
+    bw.writeBit(1);
+
+    // direct_8x8_inference_flag = 1
+    bw.writeBit(1);
+
+    // frame_cropping_flag = 0
+    bw.writeBit(0);
+
+    // vui_parameters_present_flag = 0
+    bw.writeBit(0);
+
+    // RBSP trailing bits
+    bw.writeBit(1);
+    bw.byteAlign();
+
+    return bw.getData();
+}
+
+// 生成 H.264 PPS (Picture Parameter Set)
+static std::vector<uint8_t> generate_pps_h264() {
+    BitWriter bw;
+
+    // pic_parameter_set_id = 0
+    bw.writeUE(0);
+
+    // seq_parameter_set_id = 0
+    bw.writeUE(0);
+
+    // entropy_coding_mode_flag = 1 (CABAC - High Profile 需要)
+    bw.writeBit(1);
+
+    // bottom_field_pic_order_in_frame_present_flag = 0
+    bw.writeBit(0);
+
+    // num_slice_groups_minus1 = 0
+    bw.writeUE(0);
+
+    // num_ref_idx_l0_default_active_minus1 = 0
+    bw.writeUE(0);
+
+    // num_ref_idx_l1_default_active_minus1 = 0
+    bw.writeUE(0);
+
+    // weighted_pred_flag = 0
+    bw.writeBit(0);
+
+    // weighted_bipred_idc = 0
+    bw.writeBits(0, 2);
+
+    // pic_init_qp_minus26 = 0
+    bw.writeSE(0);
+
+    // pic_init_qs_minus26 = 0
+    bw.writeSE(0);
+
+    // chroma_qp_index_offset = 0
+    bw.writeSE(0);
+
+    // deblocking_filter_control_present_flag = 1 (需要)
+    bw.writeBit(1);
+
+    // constrained_intra_pred_flag = 0
+    bw.writeBit(0);
+
+    // redundant_pic_cnt_present_flag = 0
+    bw.writeBit(0);
+
+    // RBSP trailing bits
+    bw.writeBit(1);
+    bw.byteAlign();
+
+    return bw.getData();
+}
+
+// 生成 H.264 IDR Slice (使用 I_PCM 模式)
+static std::vector<uint8_t> generate_idr_slice_h264(int width, int height, int frame_num, int idr_pic_id) {
+    BitWriter bw;
+
+    // Slice header
+    // first_mb_in_slice = 0
+    bw.writeUE(0);
+
+    // slice_type = 2 (I slice - 标准 I 帧，不是 7)
+    bw.writeUE(2);
+
+    // pic_parameter_set_id = 0
+    bw.writeUE(0);
+
+    // frame_num (根据 log2_max_frame_num_minus4=0，使用 4 位)
+    bw.writeBits(frame_num & 0x0F, 4);
+
+    // idr_pic_id
+    bw.writeUE(idr_pic_id);
+
+    // dec_ref_pic_marking (no_output_of_prior_pics_flag, long_term_reference_flag)
+    // 对于 IDR 帧，需要 no_output_of_prior_pics_flag 和 long_term_reference_flag
+    bw.writeBit(0);  // no_output_of_prior_pics_flag = 0
+    bw.writeBit(0);  // long_term_reference_flag = 0
+
+    // slice_qp_delta = 0 (QP = pic_init_qp_minus26 + 26 = 26)
+    bw.writeSE(0);
+
+    // deblocking_filter_control: disable_deblocking_filter_idc = 1 (禁用)
+    // 因为 deblocking_filter_control_present_flag = 1
+    bw.writeUE(1);
+
+    // Slice header 结束，字节对齐
+    bw.writeBit(1);
+    bw.byteAlign();
+
+    // 宏块数据：I_PCM 模式
+    int numMBs = (width / 16) * (height / 16);
+
+    for (int mb = 0; mb < numMBs; mb++) {
+        // mb_type = 25 (I_PCM in High profile)
+        bw.writeUE(25);
+
+        // I_PCM 需要字节对齐
+        bw.byteAlign();
+
+        // PCM 像素数据：YUV420 格式
+        // Y: 16x16 = 256 字节
+        for (int i = 0; i < 256; i++) {
+            bw.writeBits(128, 8);  // 灰色填充 (Y=128)
+        }
+        // Cb: 8x8 = 64 字节
+        for (int i = 0; i < 64; i++) {
+            bw.writeBits(128, 8);  // 灰色填充 (Cb=128)
+        }
+        // Cr: 8x8 = 64 字节
+        for (int i = 0; i < 64; i++) {
+            bw.writeBits(128, 8);  // 灰色填充 (Cr=128)
+        }
     }
 
-    // Start code: 0x00 0x00 0x00 0x01
-    data[0] = 0x00;
-    data[1] = 0x00;
-    data[2] = 0x00;
-    data[3] = 0x01;
+    return bw.getData();
+}
 
-    size_t headerSize = 4;
+// 将 NALU 添加 start code 并写入缓冲区
+static void write_nalu_to_buffer(uint8_t *data, size_t maxSize, size_t *outSize,
+                                  const std::vector<uint8_t>& naluData, int nalUnitType) {
+    size_t totalSize = 4 + 1 + naluData.size();  // start code + NALU header + RBSP
+
+    if (totalSize > maxSize) {
+        ALOGW("Buffer too small for NALU, need %zu, have %zu", totalSize, maxSize);
+        totalSize = maxSize;
+    }
+
+    size_t offset = 0;
+
+    // Start code: 0x00 0x00 0x00 0x01
+    data[offset++] = 0x00;
+    data[offset++] = 0x00;
+    data[offset++] = 0x00;
+    data[offset++] = 0x01;
+
+    // NALU header: forbidden_zero_bit(1) + nal_ref_idc(2) + nal_unit_type(5)
+    int nalRefIdc = (nalUnitType == NALU_TYPE_SPS || nalUnitType == NALU_TYPE_PPS ||
+                     nalUnitType == NALU_TYPE_IDR) ? 3 : 0;
+    data[offset++] = (nalRefIdc << 5) | nalUnitType;
+
+    // RBSP 数据
+    size_t copyLen = std::min(naluData.size(), maxSize - offset);
+    memcpy(data + offset, naluData.data(), copyLen);
+    offset += copyLen;
+
+    *outSize = offset;
+}
+
+// 创建 H.264 测试帧（新版本，使用合法数据）
+static size_t create_test_h264_frame(uint8_t *data, size_t size, int frameNum, FrameType frameType,
+                                    int width, int height) {
+    memset(data, 0, size);
+    size_t outSize = 0;
 
     switch (frameType) {
         case FRAME_TYPE_SPS: {
-            // SPS NALU (type 0x07)
-            // 生成一个简化的 SPS，基于指定的分辨率
-            // profile_idc=66 (Baseline), level_idc=30
-            data[4] = (NALU_TYPE_SPS << 1) | 0x00;  // forbidden_zero_bit=0, nal_ref_idc=0, nal_unit_type=7
-            headerSize = 5;
-
-            // 简化的 SPS 数据 (实际解码器可能需要更精确的数据)
-            // profile_idc (Baseline = 66)
-            if (size > 5) data[5] = 0x42;  // Baseline profile
-            // constraint_set flags
-            if (size > 6) data[6] = 0x80;
-            // level_idc (3.0 = 30)
-            if (size > 7) data[7] = 0x1E;
-
-            // 填充剩余数据
-            for (size_t i = 8; i < size; i++) {
-                data[i] = (uint8_t)(i % 256);
-            }
+            std::vector<uint8_t> spsData = generate_sps_h264(width, height);
+            write_nalu_to_buffer(data, size, &outSize, spsData, NALU_TYPE_SPS);
             break;
         }
 
         case FRAME_TYPE_PPS: {
-            // PPS NALU (type 0x08)
-            data[4] = (NALU_TYPE_PPS << 1) | 0x00;  // forbidden_zero_bit=0, nal_ref_idc=0, nal_unit_type=8
-            headerSize = 5;
-
-            // 填充剩余数据
-            for (size_t i = 5; i < size; i++) {
-                data[i] = (uint8_t)(i % 256);
-            }
+            std::vector<uint8_t> ppsData = generate_pps_h264();
+            write_nalu_to_buffer(data, size, &outSize, ppsData, NALU_TYPE_PPS);
             break;
         }
 
         case FRAME_TYPE_IDR: {
-            // IDR Frame (I-frame, type 0x05)
-            // nal_ref_idc=3 (重要的参考帧)
-            data[4] = (NALU_TYPE_IDR << 1) | 0x03;  // forbidden_zero_bit=0, nal_ref_idc=3, nal_unit_type=5
-            headerSize = 5;
-
-            // 简化的 slice header
-            // first_mb_in_slice=0, slice_type=7 (I slice)
-            if (size > 5) {
-                data[5] = 0x88;  // first_mb_in_slice=0, slice_type=I
-                data[6] = 0x80;  // pps_id=0
-            }
-
-            // 填充模拟的宏块数据
-            for (size_t i = 7; i < size; i++) {
-                data[i] = (uint8_t)((i + frameNum) % 256);
-            }
+            std::vector<uint8_t> sliceData = generate_idr_slice_h264(width, height, frameNum, frameNum);
+            write_nalu_to_buffer(data, size, &outSize, sliceData, NALU_TYPE_IDR);
             break;
         }
 
-        case FRAME_TYPE_P: {
-            // P Frame (type 0x01)
-            data[4] = (NALU_TYPE_SLICE << 1) | 0x02;  // forbidden_zero_bit=0, nal_ref_idc=1, nal_unit_type=1
-            headerSize = 5;
-
-            // 简化的 slice header
-            if (size > 5) {
-                data[5] = 0x88;  // first_mb_in_slice=0, slice_type=P
-                data[6] = 0x80;  // pps_id=0
-            }
-
-            // 填充模拟的宏块数据
-            for (size_t i = 7; i < size; i++) {
-                data[i] = (uint8_t)((i + frameNum) % 256);
-            }
-            break;
-        }
-
+        case FRAME_TYPE_P:
         case FRAME_TYPE_VPS:
         default: {
-            // H.264 没有 VPS，对于未知类型，生成 P 帧数据
-            data[4] = (NALU_TYPE_SLICE << 1) | 0x02;
-            headerSize = 5;
-            for (size_t i = 5; i < size; i++) {
-                data[i] = (uint8_t)(i % 256);
-            }
+            // 不再支持 P 帧，全部使用 IDR 帧
+            std::vector<uint8_t> sliceData = generate_idr_slice_h264(width, height, frameNum, frameNum);
+            write_nalu_to_buffer(data, size, &outSize, sliceData, NALU_TYPE_IDR);
             break;
         }
     }
+
+    return outSize;
+}
+
+// 旧版本兼容接口（使用默认分辨率）
+static size_t create_test_h264_frame(uint8_t *data, size_t size, int frameNum, FrameType frameType) {
+    // 默认使用 720p
+    return create_test_h264_frame(data, size, frameNum, frameType, 1280, 720);
 }
 
 // 保留旧函数签名以兼容
-static void create_test_h264_frame(uint8_t *data, size_t size, int frameNum) {
-    // 默认生成 P 帧
-    FrameType frameType = (frameNum == 0) ? FRAME_TYPE_IDR : FRAME_TYPE_P;
-    create_test_h264_frame(data, size, frameNum, frameType);
+static size_t create_test_h264_frame(uint8_t *data, size_t size, int frameNum) {
+    // 全部使用 IDR 帧
+    return create_test_h264_frame(data, size, frameNum, FRAME_TYPE_IDR, 1280, 720);
 }
 
-// 创建 H.265 (HEVC) 测试帧
-static void create_test_hevc_frame(uint8_t *data, size_t size, int frameNum, FrameType frameType) {
-    memset(data, 0, size);
+// ============================================================================
+// H.265 合法帧数据生成函数
+// ============================================================================
 
-    if (size < 6) {
-        return;
+// 生成 H.265 VPS (Video Parameter Set)
+static std::vector<uint8_t> generate_vps_hevc() {
+    BitWriter bw;
+
+    // vps_video_parameter_set_id = 0
+    bw.writeBits(0, 4);
+    // vps_base_layer_internal_flag = 1
+    bw.writeBit(1);
+    // vps_base_layer_available_flag = 1
+    bw.writeBit(1);
+    // vps_max_layers_minus1 = 0
+    bw.writeBits(0, 6);
+    // vps_max_sub_layers_minus1 = 0
+    bw.writeBits(0, 3);
+    // vps_temporal_id_nesting_flag = 1
+    bw.writeBit(1);
+    // vps_reserved_0xffff_16bits
+    bw.writeBits(0xFFFF, 16);
+
+    // profile_tier_level (简化)
+    // general_profile_space = 0
+    bw.writeBits(0, 2);
+    // general_tier_flag = 0
+    bw.writeBit(0);
+    // general_profile_idc = 1 (Main)
+    bw.writeBits(1, 5);
+    // general_profile_compatibility_flag[32]
+    bw.writeBits(0x40000000, 32);
+    // general_progressive_source_flag = 1
+    bw.writeBit(1);
+    // general_interlaced_source_flag = 0
+    bw.writeBit(0);
+    // general_non_packed_constraint_flag = 0
+    bw.writeBit(0);
+    // general_frame_only_constraint_flag = 1
+    bw.writeBit(1);
+    // general_reserved_zero_44bits
+    bw.writeBits(0, 44);
+    // general_level_idc = 90 (Level 3.0)
+    bw.writeBits(90, 8);
+
+    // vps_sub_layer_ordering_info_present_flag = 1
+    bw.writeBit(1);
+    // vps_max_dec_pic_buffering_minus1[0] = 0
+    bw.writeUE(0);
+    // vps_max_num_reorder_pics[0] = 0
+    bw.writeUE(0);
+    // vps_max_latency_increase_plus1[0] = 0
+    bw.writeUE(0);
+
+    // vps_max_layer_id = 0
+    bw.writeBits(0, 6);
+    // vps_num_layer_sets_minus1 = 0
+    bw.writeUE(0);
+
+    // vps_timing_info_present_flag = 0
+    bw.writeBit(0);
+
+    // RBSP trailing bits
+    bw.writeBit(1);
+    bw.byteAlign();
+
+    return bw.getData();
+}
+
+// 生成 H.265 SPS (Sequence Parameter Set)
+static std::vector<uint8_t> generate_sps_hevc(int width, int height) {
+    BitWriter bw;
+
+    // sps_video_parameter_set_id = 0
+    bw.writeBits(0, 4);
+    // sps_max_sub_layers_minus1 = 0
+    bw.writeBits(0, 3);
+    // sps_temporal_id_nesting_flag = 1
+    bw.writeBit(1);
+
+    // profile_tier_level (简化，同 VPS)
+    bw.writeBits(0, 2);  // general_profile_space
+    bw.writeBit(0);      // general_tier_flag
+    bw.writeBits(1, 5);  // general_profile_idc (Main)
+    bw.writeBits(0x40000000, 32);  // profile_compatibility
+    bw.writeBit(1);      // progressive_source
+    bw.writeBit(0);      // interlaced_source
+    bw.writeBit(0);      // non_packed_constraint
+    bw.writeBit(1);      // frame_only_constraint
+    bw.writeBits(0, 44); // reserved_zero_44bits
+    bw.writeBits(90, 8); // level_idc
+
+    // sps_seq_parameter_set_id = 0
+    bw.writeUE(0);
+    // chroma_format_idc = 1 (4:2:0)
+    bw.writeUE(1);
+
+    // pic_width_in_luma_samples
+    bw.writeUE(width);
+    // pic_height_in_luma_samples
+    bw.writeUE(height);
+
+    // conformance_window_flag = 0
+    bw.writeBit(0);
+
+    // bit_depth_luma_minus8 = 0
+    bw.writeUE(0);
+    // bit_depth_chroma_minus8 = 0
+    bw.writeUE(0);
+
+    // log2_max_pic_order_cnt_lsb_minus4 = 0
+    bw.writeUE(0);
+
+    // sps_sub_layer_ordering_info_present_flag = 1
+    bw.writeBit(1);
+    // sps_max_dec_pic_buffering_minus1[0] = 0
+    bw.writeUE(0);
+    // sps_max_num_reorder_pics[0] = 0
+    bw.writeUE(0);
+    // sps_max_latency_increase_plus1[0] = 0
+    bw.writeUE(0);
+
+    // log2_min_luma_coding_block_size_minus3 = 0
+    bw.writeUE(0);
+    // log2_diff_max_min_luma_coding_block_size = 3 (CB size = 64)
+    bw.writeUE(3);
+    // log2_min_luma_transform_block_size_minus2 = 0
+    bw.writeUE(0);
+    // log2_diff_max_min_luma_transform_block_size = 3
+    bw.writeUE(3);
+    // max_transform_hierarchy_depth_inter = 0
+    bw.writeUE(0);
+    // max_transform_hierarchy_depth_intra = 0
+    bw.writeUE(0);
+
+    // scaling_list_enabled_flag = 0
+    bw.writeBit(0);
+    // amp_enabled_flag = 0
+    bw.writeBit(0);
+    // sample_adaptive_offset_enabled_flag = 0
+    bw.writeBit(0);
+    // pcm_enabled_flag = 0
+    bw.writeBit(0);
+
+    // num_short_term_ref_pic_sets = 0
+    bw.writeUE(0);
+
+    // long_term_ref_pics_present_flag = 0
+    bw.writeBit(0);
+
+    // sps_temporal_mvp_enabled_flag = 0
+    bw.writeBit(0);
+
+    // strong_intra_smoothing_enabled_flag = 0
+    bw.writeBit(0);
+
+    // vui_parameters_present_flag = 0
+    bw.writeBit(0);
+
+    // RBSP trailing bits
+    bw.writeBit(1);
+    bw.byteAlign();
+
+    return bw.getData();
+}
+
+// 生成 H.265 PPS (Picture Parameter Set)
+static std::vector<uint8_t> generate_pps_hevc() {
+    BitWriter bw;
+
+    // pps_pic_parameter_set_id = 0
+    bw.writeUE(0);
+    // pps_seq_parameter_set_id = 0
+    bw.writeUE(0);
+    // dependent_slice_segments_enabled_flag = 0
+    bw.writeBit(0);
+    // output_flag_present_flag = 0
+    bw.writeBit(0);
+    // num_extra_slice_header_bits = 0
+    bw.writeBits(0, 3);
+    // sign_data_hiding_enabled_flag = 0
+    bw.writeBit(0);
+    // cabac_init_present_flag = 0
+    bw.writeBit(0);
+    // num_ref_idx_l0_default_active_minus1 = 0
+    bw.writeUE(0);
+    // num_ref_idx_l1_default_active_minus1 = 0
+    bw.writeUE(0);
+    // init_qp_minus26 = 0
+    bw.writeSE(0);
+    // constrained_intra_pred_flag = 0
+    bw.writeBit(0);
+    // transform_skip_enabled_flag = 0
+    bw.writeBit(0);
+    // cu_qp_delta_enabled_flag = 0
+    bw.writeBit(0);
+    // pps_cb_qp_offset = 0
+    bw.writeSE(0);
+    // pps_cr_qp_offset = 0
+    bw.writeSE(0);
+    // pps_slice_chroma_qp_offsets_present_flag = 0
+    bw.writeBit(0);
+    // weighted_pred_flag = 0
+    bw.writeBit(0);
+    // weighted_bipred_flag = 0
+    bw.writeBit(0);
+    // transquant_bypass_enabled_flag = 0
+    bw.writeBit(0);
+    // tiles_enabled_flag = 0
+    bw.writeBit(0);
+    // entropy_coding_sync_enabled_flag = 0
+    bw.writeBit(0);
+    // pps_loop_filter_across_slices_enabled_flag = 0
+    bw.writeBit(0);
+    // deblocking_filter_control_present_flag = 0
+    bw.writeBit(0);
+    // pps_scaling_list_data_present_flag = 0
+    bw.writeBit(0);
+    // lists_modification_present_flag = 0
+    bw.writeBit(0);
+    // log2_parallel_merge_level_minus2 = 0
+    bw.writeUE(0);
+    // slice_segment_header_extension_present_flag = 0
+    bw.writeBit(0);
+    // pps_extension_present_flag = 0
+    bw.writeBit(0);
+
+    // RBSP trailing bits
+    bw.writeBit(1);
+    bw.byteAlign();
+
+    return bw.getData();
+}
+
+// 生成 H.265 IDR Slice (简化版本)
+static std::vector<uint8_t> generate_idr_slice_hevc(int width, int height, int frame_num) {
+    BitWriter bw;
+
+    // Slice header (简化)
+    // first_slice_segment_in_pic_flag = 1
+    bw.writeBit(1);
+    // no_output_of_prior_pics_flag = 0
+    bw.writeBit(0);
+    // slice_pic_parameter_set_id = 0
+    bw.writeUE(0);
+
+    // slice_type = 2 (I slice)
+    bw.writeUE(2);
+
+    // slice_qp_delta = 0
+    bw.writeSE(0);
+
+    // 字节对齐
+    bw.writeBit(1);
+    bw.byteAlign();
+
+    // 简化的 slice 数据 - 填充一些数据
+    // 实际 H.265 需要更复杂的编码，这里简化处理
+    for (size_t i = 0; i < 1024; i++) {
+        bw.writeBits(0, 8);
     }
 
-    // Start code: 0x00 0x00 0x00 0x01
-    data[0] = 0x00;
-    data[1] = 0x00;
-    data[2] = 0x00;
-    data[3] = 0x01;
+    return bw.getData();
+}
 
-    // H.265 NALU Header: 2 字节
-    // Byte 1: forbidden_zero_bit(1) + nal_unit_type(6) + nuh_layer_id_hi(1)
-    // Byte 2: nuh_layer_id_lo(5) + nuh_temporal_id_plus1(3)
+// 将 H.265 NALU 添加 start code 并写入缓冲区
+static void write_nalu_hevc_to_buffer(uint8_t *data, size_t maxSize, size_t *outSize,
+                                       const std::vector<uint8_t>& naluData, int nalUnitType) {
+    size_t totalSize = 4 + 2 + naluData.size();  // start code + NALU header (2 bytes) + RBSP
+
+    if (totalSize > maxSize) {
+        ALOGW("Buffer too small for HEVC NALU, need %zu, have %zu", totalSize, maxSize);
+        totalSize = maxSize;
+    }
+
+    size_t offset = 0;
+
+    // Start code: 0x00 0x00 0x00 0x01
+    data[offset++] = 0x00;
+    data[offset++] = 0x00;
+    data[offset++] = 0x00;
+    data[offset++] = 0x01;
+
+    // H.265 NALU header (2 bytes):
+    // forbidden_zero_bit(1) + nal_unit_type(6) + nuh_layer_id_hi(1)
+    // nuh_layer_id_lo(5) + nuh_temporal_id_plus1(3)
+    int layerId = 0;
+    int temporalIdPlus1 = 1;
+    data[offset++] = (nalUnitType << 1) | ((layerId >> 5) & 1);
+    data[offset++] = ((layerId & 0x1F) << 3) | temporalIdPlus1;
+
+    // RBSP 数据
+    size_t copyLen = std::min(naluData.size(), maxSize - offset);
+    memcpy(data + offset, naluData.data(), copyLen);
+    offset += copyLen;
+
+    *outSize = offset;
+}
+
+// 创建 H.265 测试帧（新版本，使用合法数据）
+static size_t create_test_hevc_frame(uint8_t *data, size_t size, int frameNum, FrameType frameType,
+                                    int width, int height) {
+    memset(data, 0, size);
+    size_t outSize = 0;
 
     switch (frameType) {
         case FRAME_TYPE_VPS: {
-            // VPS NALU (type 32)
-            // forbidden_zero_bit=0, nal_unit_type=32, nuh_layer_id=0, nuh_temporal_id_plus1=1
-            data[4] = (HEVC_NALU_TYPE_VPS << 1);  // type=32, layer_id hi bit=0
-            data[5] = 0x01;  // layer_id lo=0, temporal_id_plus1=1
-
-            // 填充 VPS 数据
-            if (size > 6) data[6] = 0x0C;  // vps_video_parameter_set_id=0, vps_max_layers=1
-            if (size > 7) data[7] = 0x01;  // vps_max_sub_layers=1
-            for (size_t i = 8; i < size; i++) {
-                data[i] = (uint8_t)(i % 256);
-            }
+            std::vector<uint8_t> vpsData = generate_vps_hevc();
+            write_nalu_hevc_to_buffer(data, size, &outSize, vpsData, HEVC_NALU_TYPE_VPS);
             break;
         }
 
         case FRAME_TYPE_SPS: {
-            // SPS NALU (type 33)
-            data[4] = (HEVC_NALU_TYPE_SPS << 1);
-            data[5] = 0x01;
-
-            // 填充 SPS 数据
-            if (size > 6) data[6] = 0x01;  // sps_video_parameter_set_id=0
-            if (size > 7) data[7] = 0x01;  // sps_max_sub_layers=1
-            for (size_t i = 8; i < size; i++) {
-                data[i] = (uint8_t)(i % 256);
-            }
+            std::vector<uint8_t> spsData = generate_sps_hevc(width, height);
+            write_nalu_hevc_to_buffer(data, size, &outSize, spsData, HEVC_NALU_TYPE_SPS);
             break;
         }
 
         case FRAME_TYPE_PPS: {
-            // PPS NALU (type 34)
-            data[4] = (HEVC_NALU_TYPE_PPS << 1);
-            data[5] = 0x01;
-
-            // 填充 PPS 数据
-            for (size_t i = 6; i < size; i++) {
-                data[i] = (uint8_t)(i % 256);
-            }
+            std::vector<uint8_t> ppsData = generate_pps_hevc();
+            write_nalu_hevc_to_buffer(data, size, &outSize, ppsData, HEVC_NALU_TYPE_PPS);
             break;
         }
 
-        case FRAME_TYPE_IDR: {
-            // IDR Frame (type 19)
-            data[4] = (HEVC_NALU_TYPE_IDR << 1) | 0x01;  // type=19, layer_id hi=0
-            data[5] = 0x01;  // layer_id lo=0, temporal_id_plus1=1
-
-            // 填充 slice 数据
-            if (size > 6) {
-                data[6] = 0x80;  // slice_segment_address
-            }
-            for (size_t i = 7; i < size; i++) {
-                data[i] = (uint8_t)((i + frameNum) % 256);
-            }
+        case FRAME_TYPE_IDR:
+        case FRAME_TYPE_P:
+        default: {
+            std::vector<uint8_t> sliceData = generate_idr_slice_hevc(width, height, frameNum);
+            write_nalu_hevc_to_buffer(data, size, &outSize, sliceData, HEVC_NALU_TYPE_IDR);
             break;
         }
+    }
 
-        case FRAME_TYPE_P: {
-            // P Frame (type 1 - TRAIL_R)
-            data[4] = (HEVC_NALU_TYPE_P << 1) | 0x01;  // type=1, layer_id hi=0
-            data[5] = 0x01;  // layer_id lo=0, temporal_id_plus1=1
+    return outSize;
+}
 
-            // 填充 slice 数据
-            if (size > 6) {
-                data[6] = 0x80;
-            }
-            for (size_t i = 7; i < size; i++) {
-                data[i] = (uint8_t)((i + frameNum) % 256);
-            }
-            break;
-        }
+// 旧版本兼容接口
+static size_t create_test_hevc_frame(uint8_t *data, size_t size, int frameNum, FrameType frameType) {
+    return create_test_hevc_frame(data, size, frameNum, frameType, 1280, 720);
+}
+
+// 统一的帧创建入口（新版本，带分辨率参数）
+static size_t create_test_frame(const char *mimeType, uint8_t *data, size_t size,
+                              int frameNum, FrameType frameType, int width, int height) {
+    if (mimeType != NULL && strcmp(mimeType, "video/hevc") == 0) {
+        return create_test_hevc_frame(data, size, frameNum, frameType, width, height);
+    } else {
+        return create_test_h264_frame(data, size, frameNum, frameType, width, height);
     }
 }
 
-// 统一的帧创建入口，根据 mimeType 选择 H.264 或 H.265 格式
-static void create_test_frame(const char *mimeType, uint8_t *data, size_t size,
+// 旧版本兼容接口
+static size_t create_test_frame(const char *mimeType, uint8_t *data, size_t size,
                               int frameNum, FrameType frameType) {
-    if (mimeType != NULL && strcmp(mimeType, "video/hevc") == 0) {
-        create_test_hevc_frame(data, size, frameNum, frameType);
-    } else {
-        create_test_h264_frame(data, size, frameNum, frameType);
-    }
+    return create_test_frame(mimeType, data, size, frameNum, frameType, 1280, 720);
 }
 
 // 单次解码器测试
+
+// ============================================================================
+// 输入线程函数 - 负责向解码器提交帧数据
+// ============================================================================
+static void* input_thread_func(void* arg) {
+    DecoderContext* ctx = (DecoderContext*)arg;
+    AMediaCodec* codec = ctx->codec;
+    TestParams* params = ctx->params;
+    int maxFrames = 10;  // 每次测试周期解码 10 帧
+
+    ALOGI("[Input Thread] Starting, target frames: %d", maxFrames);
+
+    for (int i = 0; i < maxFrames && g_running && !ctx->hasError; i++) {
+        // 获取输入缓冲区
+        ssize_t index = AMediaCodec_dequeueInputBuffer(codec, 5000000); // 5 秒超时
+        if (index >= 0) {
+            size_t bufferSize = 0;
+            uint8_t* buffer = AMediaCodec_getInputBuffer(codec, (size_t)index, &bufferSize);
+            if (buffer == NULL) {
+                ALOGE("[Input Thread] Failed to get input buffer at index %zd", index);
+                ctx->hasError = true;
+                break;
+            }
+
+            // 使用缓冲区最大容量作为输入，函数返回实际帧大小
+            int64_t presentationTimeUs = ctx->framesSubmitted * 1000000 / params->fps;
+
+            // 全部使用 IDR 帧，返回实际帧大小
+            size_t actualSize = create_test_frame(params->mimeType, buffer, bufferSize,
+                                                  ctx->framesSubmitted, FRAME_TYPE_IDR,
+                                                  params->width, params->height);
+
+            media_status_t err = AMediaCodec_queueInputBuffer(codec, (size_t)index, 0, actualSize,
+                                                              presentationTimeUs, 0);
+            if (err != AMEDIA_OK) {
+                ALOGE("[Input Thread] Failed to queue input buffer: %d", err);
+                ctx->hasError = true;
+                break;
+            }
+
+            ctx->framesSubmitted++;
+            ALOGI("[Input Thread] Frame %d submitted, size: %zu (buffer: %zu)",
+                  ctx->framesSubmitted.load(), actualSize, bufferSize);
+
+        } else if (index == -EAGAIN) {
+            ALOGW("[Input Thread] No available input buffer, retrying...");
+            usleep(10000);  // 10ms 后重试
+            i--;  // 重试当前帧
+        } else {
+            ALOGE("[Input Thread] Dequeue input buffer failed: %zd", index);
+            ctx->hasError = true;
+            break;
+        }
+    }
+
+    // 发送 EOS
+    if (!ctx->hasError && g_running) {
+        ssize_t index = AMediaCodec_dequeueInputBuffer(codec, 1000000);  // 1 秒超时
+        if (index >= 0) {
+            AMediaCodec_queueInputBuffer(codec, (size_t)index, 0, 0, 0, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
+            ALOGI("[Input Thread] EOS sent");
+        }
+    }
+
+    ctx->inputDone = true;
+    ALOGI("[Input Thread] Finished, submitted %d frames", ctx->framesSubmitted.load());
+    return NULL;
+}
+
+// ============================================================================
+// 输出线程函数 - 负责从解码器获取输出帧
+// ============================================================================
+static void* output_thread_func(void* arg) {
+    DecoderContext* ctx = (DecoderContext*)arg;
+    AMediaCodec* codec = ctx->codec;
+
+    ALOGI("[Output Thread] Starting");
+
+    while (g_running && !ctx->hasError) {
+        AMediaCodecBufferInfo info;
+        ssize_t outIndex = AMediaCodec_dequeueOutputBuffer(codec, &info, 500000);  // 500ms 超时
+
+        if (outIndex >= 0) {
+            if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
+                ALOGI("[Output Thread] Received EOS");
+                AMediaCodec_releaseOutputBuffer(codec, (size_t)outIndex, false);
+                break;
+            }
+
+            ctx->framesReceived++;
+            ALOGI("[Output Thread] Frame %d received, size: %d, pts: %lld",
+                  ctx->framesReceived.load(), info.size, (long long)info.presentationTimeUs);
+
+            // 释放输出缓冲区
+            AMediaCodec_releaseOutputBuffer(codec, (size_t)outIndex, false);
+
+        } else if (outIndex == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+            ALOGI("[Output Thread] Output format changed");
+
+        } else if (outIndex == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
+            ALOGI("[Output Thread] Output buffers changed");
+
+        } else if (outIndex == -EAGAIN || outIndex == -ETIMEDOUT) {
+            // 暂时无输出，检查是否输入已完成
+            if (ctx->inputDone) {
+                // 输入已完成，再等待一段时间后退出
+                int waitCount = 0;
+                while (waitCount < 20 && g_running) {  // 最多等待 10 秒
+                    outIndex = AMediaCodec_dequeueOutputBuffer(codec, &info, 500000);
+                    if (outIndex >= 0) {
+                        if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
+                            ALOGI("[Output Thread] Received EOS (late)");
+                            AMediaCodec_releaseOutputBuffer(codec, (size_t)outIndex, false);
+                            break;
+                        }
+                        ctx->framesReceived++;
+                        AMediaCodec_releaseOutputBuffer(codec, (size_t)outIndex, false);
+                    } else if (outIndex == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+                        ALOGI("[Output Thread] Output format changed (late)");
+                    } else {
+                        waitCount++;
+                    }
+                }
+                break;
+            }
+            // 否则继续等待
+
+        } else {
+            ALOGE("[Output Thread] Dequeue output buffer failed: %zd", outIndex);
+            // 解码错误不中断，继续尝试获取输出
+        }
+    }
+
+    ctx->outputDone = true;
+    ALOGI("[Output Thread] Finished, received %d frames", ctx->framesReceived.load());
+    return NULL;
+}
+
+// ============================================================================
+// 单次解码器测试（使用双线程模式）
+// ============================================================================
 static bool test_decoder_cycle(TestParams *params, int cycleNum, int *elapsedMs) {
     int64_t startTime = get_time_ms();
     AMediaCodec *codec = NULL;
@@ -432,9 +1097,9 @@ static bool test_decoder_cycle(TestParams *params, int cycleNum, int *elapsedMs)
             size_t bufferSize = 0;
             uint8_t *buffer = AMediaCodec_getInputBuffer(codec, (size_t)vpsIndex, &bufferSize);
             if (buffer != NULL) {
-                create_test_frame(params->mimeType, buffer, bufferSize, 0, FRAME_TYPE_VPS);
-                AMediaCodec_queueInputBuffer(codec, (size_t)vpsIndex, 0, bufferSize, 0, 0);
-                ALOGI("VPS data sent");
+                size_t actualSize = create_test_frame(params->mimeType, buffer, bufferSize, 0, FRAME_TYPE_VPS);
+                AMediaCodec_queueInputBuffer(codec, (size_t)vpsIndex, 0, actualSize, 0, 0);
+                ALOGI("VPS data sent, size: %zu", actualSize);
             }
         }
     }
@@ -445,9 +1110,10 @@ static bool test_decoder_cycle(TestParams *params, int cycleNum, int *elapsedMs)
         size_t bufferSize = 0;
         uint8_t *buffer = AMediaCodec_getInputBuffer(codec, (size_t)spsIndex, &bufferSize);
         if (buffer != NULL) {
-            create_test_frame(params->mimeType, buffer, bufferSize, 0, FRAME_TYPE_SPS);
-            AMediaCodec_queueInputBuffer(codec, (size_t)spsIndex, 0, bufferSize, 0, 0);
-            ALOGI("SPS data sent");
+            size_t actualSize = create_test_frame(params->mimeType, buffer, bufferSize, 0, FRAME_TYPE_SPS,
+                             params->width, params->height);
+            AMediaCodec_queueInputBuffer(codec, (size_t)spsIndex, 0, actualSize, 0, 0);
+            ALOGI("SPS data sent, size: %zu", actualSize);
         }
     }
 
@@ -457,68 +1123,45 @@ static bool test_decoder_cycle(TestParams *params, int cycleNum, int *elapsedMs)
         size_t bufferSize = 0;
         uint8_t *buffer = AMediaCodec_getInputBuffer(codec, (size_t)ppsIndex, &bufferSize);
         if (buffer != NULL) {
-            create_test_frame(params->mimeType, buffer, bufferSize, 0, FRAME_TYPE_PPS);
-            AMediaCodec_queueInputBuffer(codec, (size_t)ppsIndex, 0, bufferSize, 0, 0);
-            ALOGI("PPS data sent");
+            size_t actualSize = create_test_frame(params->mimeType, buffer, bufferSize, 0, FRAME_TYPE_PPS,
+                             params->width, params->height);
+            AMediaCodec_queueInputBuffer(codec, (size_t)ppsIndex, 0, actualSize, 0, 0);
+            ALOGI("PPS data sent, size: %zu", actualSize);
         }
     }
 
-    // 5. 模拟解码几帧
-    ALOGI("[5] Simulating decoding");
-    int frameCount = 0;
-    int maxFrames = 10;
+    // 5. 创建解码器上下文并启动双线程模式
+    ALOGI("[5] Starting dual-thread decoding mode");
 
-    for (int i = 0; i < maxFrames && g_running; i++) {
-        // 提交输入缓冲区
-        ssize_t index = AMediaCodec_dequeueInputBuffer(codec, 5000000); // 5 秒超时
-        if (index >= 0) {
-            size_t bufferSize = 0;
-            uint8_t *buffer = AMediaCodec_getInputBuffer(codec, (size_t)index, &bufferSize);
-            if (buffer == NULL) {
-                ALOGE("Failed to get input buffer at index %zd", index);
-                break;
-            }
+    DecoderContext ctx;
+    ctx.codec = codec;
+    ctx.params = params;
+    ctx.inputDone = false;
+    ctx.outputDone = false;
+    ctx.framesSubmitted = 0;
+    ctx.framesReceived = 0;
+    ctx.hasError = false;
 
-            size_t offset = 0;
-            size_t size = bufferSize;
-            int64_t presentationTimeUs = i * 1000000 / params->fps;
+    // 创建输入输出线程
+    pthread_t inputThread, outputThread;
+    int inputRet = pthread_create(&inputThread, NULL, input_thread_func, &ctx);
+    int outputRet = pthread_create(&outputThread, NULL, output_thread_func, &ctx);
 
-            // 第一帧使用 IDR，其余使用 P 帧
-            FrameType frameType = (i == 0) ? FRAME_TYPE_IDR : FRAME_TYPE_P;
-            create_test_frame(params->mimeType, buffer, bufferSize, i, frameType);
-
-            err = AMediaCodec_queueInputBuffer(codec, (size_t)index, offset, size, presentationTimeUs, 0);
-            if (err != AMEDIA_OK) {
-                ALOGE("Failed to queue input buffer: %d", err);
-                break;
-            }
-            frameCount++;
-        } else if (index == -EAGAIN) {
-            ALOGW("No available input buffer");
-        } else {
-            ALOGE("Dequeue input buffer failed: %zd", index);
-            break;
-        }
-
-        // 获取输出缓冲区
-        AMediaCodecBufferInfo info;
-        ssize_t outIndex = AMediaCodec_dequeueOutputBuffer(codec, &info, 5000000);
-        if (outIndex >= 0) {
-            if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
-                ALOGI("Received EOS");
-                AMediaCodec_releaseOutputBuffer(codec, (size_t)outIndex, false);
-                break;
-            }
-            // 释放输出缓冲区
-            AMediaCodec_releaseOutputBuffer(codec, (size_t)outIndex, false);
-        } else if (outIndex == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
-            ALOGI("Output format changed");
-        } else if (outIndex != -EAGAIN && outIndex != -ETIMEDOUT) {
-            ALOGE("Dequeue output buffer failed: %zd", outIndex);
-        }
+    if (inputRet != 0 || outputRet != 0) {
+        ALOGE("Failed to create threads: input=%d, output=%d", inputRet, outputRet);
+        ctx.hasError = true;
     }
 
-    ALOGI("Decoded %d frames", frameCount);
+    // 等待线程完成
+    if (inputRet == 0) {
+        pthread_join(inputThread, NULL);
+    }
+    if (outputRet == 0) {
+        pthread_join(outputThread, NULL);
+    }
+
+    ALOGI("Decoding completed: submitted=%d, received=%d",
+          ctx.framesSubmitted.load(), ctx.framesReceived.load());
 
     // 6. 停止解码器 (带超时保护)
     ALOGI("[6] Stopping decoder (timeout: %d ms)", g_apiTimeoutMs);
