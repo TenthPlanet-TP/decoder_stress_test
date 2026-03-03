@@ -7,7 +7,7 @@
  *
  * 运行命令：
  * adb push ../libs/arm64-v8a/decoder_stress_test /data/local/tmp/
- * adb shell /data/local/tmp/decoder_stress_test -c video/avc -w 1280 -h 720 -i 1000 -t 2 -d 5
+ * adb shell /data/local/tmp/decoder_stress_test -c video/avc -w 720 -h 1280 -i 1000 -t 2 -d 5
  */
 
 #include <media/NdkMediaCodec.h>
@@ -21,13 +21,13 @@
 #include <pthread.h>
 #include <signal.h>
 #include <vector>
-#include <future>
 #include <functional>
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
 
 #define LOG_TAG "DecoderStressTest"
+#define ALOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
 #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 #define ALOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
@@ -37,57 +37,6 @@ static volatile bool g_running = true;
 static volatile int g_testCount = 0;
 static volatile int g_errorCount = 0;
 static volatile int g_timeoutCount = 0;
-
-// API 超时配置 (毫秒)
-static int g_apiTimeoutMs = 10000;  // 默认 10 秒超时
-
-// 超时保护结果
-typedef struct {
-    bool timedOut;          // 是否超时
-    media_status_t status;  // API 返回状态
-} TimeoutResult;
-
-// 带超时保护的 API 调用包装
-template<typename Func>
-static TimeoutResult call_with_timeout(Func func, int timeoutMs) {
-    TimeoutResult result;
-    result.timedOut = false;
-    result.status = AMEDIA_OK;
-
-    std::future<media_status_t> future = std::async(std::launch::async, func);
-
-    std::future_status status = future.wait_for(std::chrono::milliseconds(timeoutMs));
-
-    if (status == std::future_status::timeout) {
-        result.timedOut = true;
-        ALOGE("API call timed out after %d ms", timeoutMs);
-    } else {
-        result.status = future.get();
-    }
-
-    return result;
-}
-
-// 带超时保护的 AMediaCodec_start
-static TimeoutResult codec_start_with_timeout(AMediaCodec *codec, int timeoutMs) {
-    return call_with_timeout([codec]() {
-        return AMediaCodec_start(codec);
-    }, timeoutMs);
-}
-
-// 带超时保护的 AMediaCodec_stop
-static TimeoutResult codec_stop_with_timeout(AMediaCodec *codec, int timeoutMs) {
-    return call_with_timeout([codec]() {
-        return AMediaCodec_stop(codec);
-    }, timeoutMs);
-}
-
-// 带超时保护的 AMediaCodec_delete
-static TimeoutResult codec_delete_with_timeout(AMediaCodec *codec, int timeoutMs) {
-    return call_with_timeout([codec]() {
-        return AMediaCodec_delete(codec);
-    }, timeoutMs);
-}
 
 // 信号处理
 void signal_handler(int sig) {
@@ -891,7 +840,9 @@ static void* input_thread_func(void* arg) {
 
     for (int i = 0; i < maxFrames && g_running && !ctx->hasError; i++) {
         // 获取输入缓冲区
+        ALOGD(">>> [Input Thread] AMediaCodec_dequeueInputBuffer() - 可能阻塞的调用");
         ssize_t index = AMediaCodec_dequeueInputBuffer(codec, 5000000); // 5 秒超时
+        ALOGD("<<< [Input Thread] AMediaCodec_dequeueInputBuffer() - 调用完成，index=%zd", index);
         if (index >= 0) {
             size_t bufferSize = 0;
             uint8_t* buffer = AMediaCodec_getInputBuffer(codec, (size_t)index, &bufferSize);
@@ -909,8 +860,10 @@ static void* input_thread_func(void* arg) {
                                                   ctx->framesSubmitted, FRAME_TYPE_IDR,
                                                   params->width, params->height);
 
+            ALOGD(">>> [Input Thread] AMediaCodec_queueInputBuffer() - 可能阻塞的调用");
             media_status_t err = AMediaCodec_queueInputBuffer(codec, (size_t)index, 0, actualSize,
                                                               presentationTimeUs, 0);
+            ALOGD("<<< [Input Thread] AMediaCodec_queueInputBuffer() - 调用完成，status=%d", err);
             if (err != AMEDIA_OK) {
                 ALOGE("[Input Thread] Failed to queue input buffer: %d", err);
                 ctx->hasError = true;
@@ -957,12 +910,16 @@ static void* output_thread_func(void* arg) {
 
     while (g_running && !ctx->hasError) {
         AMediaCodecBufferInfo info;
+        ALOGD(">>> [Output Thread] AMediaCodec_dequeueOutputBuffer() - 可能阻塞的调用");
         ssize_t outIndex = AMediaCodec_dequeueOutputBuffer(codec, &info, 500000);  // 500ms 超时
+        ALOGD("<<< [Output Thread] AMediaCodec_dequeueOutputBuffer() - 调用完成，index=%zd", outIndex);
 
         if (outIndex >= 0) {
             if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
                 ALOGI("[Output Thread] Received EOS");
+                ALOGD(">>> [Output Thread] AMediaCodec_releaseOutputBuffer() - 可能阻塞的调用");
                 AMediaCodec_releaseOutputBuffer(codec, (size_t)outIndex, false);
+                ALOGD("<<< [Output Thread] AMediaCodec_releaseOutputBuffer() - 调用完成");
                 break;
             }
 
@@ -971,7 +928,9 @@ static void* output_thread_func(void* arg) {
                   ctx->framesReceived.load(), info.size, (long long)info.presentationTimeUs);
 
             // 释放输出缓冲区
+            ALOGD(">>> [Output Thread] AMediaCodec_releaseOutputBuffer() - 可能阻塞的调用");
             AMediaCodec_releaseOutputBuffer(codec, (size_t)outIndex, false);
+            ALOGD("<<< [Output Thread] AMediaCodec_releaseOutputBuffer() - 调用完成");
 
         } else if (outIndex == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
             ALOGI("[Output Thread] Output format changed");
@@ -985,15 +944,21 @@ static void* output_thread_func(void* arg) {
                 // 输入已完成，再等待一段时间后退出
                 int waitCount = 0;
                 while (waitCount < 20 && g_running) {  // 最多等待 10 秒
+                    ALOGD(">>> [Output Thread] AMediaCodec_dequeueOutputBuffer() (late) - 可能阻塞的调用");
                     outIndex = AMediaCodec_dequeueOutputBuffer(codec, &info, 500000);
+                    ALOGD("<<< [Output Thread] AMediaCodec_dequeueOutputBuffer() (late) - 调用完成，index=%zd", outIndex);
                     if (outIndex >= 0) {
                         if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
                             ALOGI("[Output Thread] Received EOS (late)");
+                            ALOGD(">>> [Output Thread] AMediaCodec_releaseOutputBuffer() (late) - 可能阻塞的调用");
                             AMediaCodec_releaseOutputBuffer(codec, (size_t)outIndex, false);
+                            ALOGD("<<< [Output Thread] AMediaCodec_releaseOutputBuffer() (late) - 调用完成");
                             break;
                         }
                         ctx->framesReceived++;
+                        ALOGD(">>> [Output Thread] AMediaCodec_releaseOutputBuffer() (late) - 可能阻塞的调用");
                         AMediaCodec_releaseOutputBuffer(codec, (size_t)outIndex, false);
+                        ALOGD("<<< [Output Thread] AMediaCodec_releaseOutputBuffer() (late) - 调用完成");
                     } else if (outIndex == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
                         ALOGI("[Output Thread] Output format changed (late)");
                     } else {
@@ -1070,18 +1035,16 @@ static bool test_decoder_cycle(TestParams *params, int cycleNum, int *elapsedMs)
 
     ALOGI("Codec configured successfully");
 
-    // 3. 启动解码器 (带超时保护)
-    ALOGI("[3] Starting decoder (timeout: %d ms)", g_apiTimeoutMs);
-    TimeoutResult startResult = codec_start_with_timeout(codec, g_apiTimeoutMs);
-    if (startResult.timedOut) {
-        ALOGE("!!! START TIMEOUT: AMediaCodec_start timed out after %d ms !!!", g_apiTimeoutMs);
-        // 超时时不应该继续操作，直接返回失败
-        // 注意：此时 codec 可能处于不确定状态，无法安全释放
-        return false;
-    }
-    if (startResult.status != AMEDIA_OK) {
-        ALOGE("Failed to start codec: %d", startResult.status);
+    // 3. 启动解码器
+    ALOGI("[3] Starting decoder");
+    ALOGD(">>> AMediaCodec_start() - 可能阻塞的调用");
+    err = AMediaCodec_start(codec);
+    ALOGD("<<< AMediaCodec_start() - 调用完成，status=%d", err);
+    if (err != AMEDIA_OK) {
+        ALOGE("Failed to start codec: %d", err);
+        ALOGD(">>> AMediaCodec_delete() - 可能阻塞的调用");
         AMediaCodec_delete(codec);
+        ALOGD("<<< AMediaCodec_delete() - 调用完成");
         return false;
     }
 
@@ -1163,33 +1126,24 @@ static bool test_decoder_cycle(TestParams *params, int cycleNum, int *elapsedMs)
     ALOGI("Decoding completed: submitted=%d, received=%d",
           ctx.framesSubmitted.load(), ctx.framesReceived.load());
 
-    // 6. 停止解码器 (带超时保护)
-    ALOGI("[6] Stopping decoder (timeout: %d ms)", g_apiTimeoutMs);
-    TimeoutResult stopResult = codec_stop_with_timeout(codec, g_apiTimeoutMs);
-    if (stopResult.timedOut) {
-        ALOGE("!!! STOP TIMEOUT: AMediaCodec_stop timed out after %d ms !!!", g_apiTimeoutMs);
-        // 超时时无法安全继续，直接返回失败
-        // 注意：codec 可能处于不确定状态
-        *elapsedMs = (int)(get_time_ms() - startTime);
-        return false;
-    }
-    if (stopResult.status != AMEDIA_OK) {
-        ALOGE("Failed to stop codec: %d", stopResult.status);
+    // 6. 停止解码器
+    ALOGI("[6] Stopping decoder");
+    ALOGD(">>> AMediaCodec_stop() - 可能阻塞的调用");
+    err = AMediaCodec_stop(codec);
+    ALOGD("<<< AMediaCodec_stop() - 调用完成，status=%d", err);
+    if (err != AMEDIA_OK) {
+        ALOGE("Failed to stop codec: %d", err);
     }
 
     ALOGI("Codec stopped");
 
-    // 7. 释放解码器 (带超时保护)
-    ALOGI("[7] Releasing decoder (timeout: %d ms)", g_apiTimeoutMs);
-    TimeoutResult deleteResult = codec_delete_with_timeout(codec, g_apiTimeoutMs);
-    if (deleteResult.timedOut) {
-        ALOGE("!!! DELETE TIMEOUT: AMediaCodec_delete timed out after %d ms !!!", g_apiTimeoutMs);
-        // 超时时 codec 可能泄漏，但测试程序需要继续
-        *elapsedMs = (int)(get_time_ms() - startTime);
-        return false;
-    }
-    if (deleteResult.status != AMEDIA_OK) {
-        ALOGE("Failed to delete codec: %d", deleteResult.status);
+    // 7. 释放解码器
+    ALOGI("[7] Releasing decoder");
+    ALOGD(">>> AMediaCodec_delete() - 可能阻塞的调用");
+    err = AMediaCodec_delete(codec);
+    ALOGD("<<< AMediaCodec_delete() - 调用完成，status=%d", err);
+    if (err != AMEDIA_OK) {
+        ALOGE("Failed to delete codec: %d", err);
     } else {
         ALOGI("Codec released");
     }
@@ -1262,7 +1216,6 @@ static void print_usage(const char *prog) {
     printf("  -i <iterations>  Test iterations (default: 100)\n");
     printf("  -t <threads>     Number of threads (default: 1)\n");
     printf("  -d <delay>       Delay between cycles in ms (default: 10)\n");
-    printf("  -o <timeout>     API timeout in ms (default: 10000)\n");
     printf("  -v <level>       Verbosity level (0-2, default: 1)\n");
     printf("\nExamples:\n");
     printf("  # Basic test\n");
@@ -1271,8 +1224,6 @@ static void print_usage(const char *prog) {
     printf("  %s -c video/avc -i 200 -t 3 -d 5\n", prog);
     printf("\n  # Quick test with fast switching\n");
     printf("  %s -c video/avc -i 1000 -d 2\n", prog);
-    printf("\n  # Test with custom API timeout (5 seconds)\n");
-    printf("  %s -c video/avc -i 50 -o 5000\n", prog);
     printf("\n");
 }
 
@@ -1293,7 +1244,7 @@ int main(int argc, char *argv[]) {
 
     // 解析命令行参数
     int opt;
-    while ((opt = getopt(argc, argv, "c:w:h:i:t:d:o:v:")) != -1) {
+    while ((opt = getopt(argc, argv, "c:w:h:i:t:d:v:")) != -1) {
         switch (opt) {
             case 'c':
                 params.mimeType = optarg;
@@ -1312,9 +1263,6 @@ int main(int argc, char *argv[]) {
                 break;
             case 'd':
                 params.releaseDelayMs = atoi(optarg);
-                break;
-            case 'o':
-                g_apiTimeoutMs = atoi(optarg);
                 break;
             case 'v':
                 verbosity = atoi(optarg);
