@@ -1,11 +1,11 @@
 /*
  * MediaCodec Decoder Stress Test (NDK Version)
- * 用于复现 Rockchip OMX IL 解码器卡死问题
+ * 用于复现 OMX IL 解码器卡死问题
  *
- * 编译命令:
+ * 编译命令：
  * cd jni && ndk-build -j20
  *
- * 运行命令:
+ * 运行命令：
  * adb push ../libs/arm64-v8a/decoder_stress_test /data/local/tmp/
  * adb shell /data/local/tmp/decoder_stress_test
  */
@@ -29,7 +29,7 @@
 #define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 #define ALOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 
-// 全局标志,用于控制测试
+// 全局标志，用于控制测试
 static volatile bool g_running = true;
 static volatile int g_testCount = 0;
 static volatile int g_errorCount = 0;
@@ -92,7 +92,7 @@ void signal_handler(int sig) {
     g_running = false;
 }
 
-// 获取当前时间(毫秒)
+// 获取当前时间 (毫秒)
 static int64_t get_time_ms() {
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -101,12 +101,9 @@ static int64_t get_time_ms() {
 
 // 解码器测试参数
 typedef struct {
-    const char *codecName;
     const char *mimeType;
     int width;
     int height;
-    int width_cif;
-    int height_cif;
     int fps;
     int testIterations;
     int releaseDelayMs;
@@ -144,7 +141,7 @@ typedef enum {
     FRAME_TYPE_P
 } FrameType;
 
-// 创建输入缓冲区(模拟 H.264 帧)
+// 创建输入缓冲区 (模拟 H.264 帧)
 static void create_test_h264_frame(uint8_t *data, size_t size, int frameNum, FrameType frameType) {
     memset(data, 0, size);
 
@@ -364,7 +361,7 @@ static bool test_decoder_cycle(TestParams *params, int cycleNum, int *elapsedMs)
 
     ALOGI("========== Cycle %d ==========", cycleNum);
     ALOGI("Codec: %s, Size: %dx%d, Iteration: %d/%d",
-          params->codecName, params->width, params->height,
+          params->mimeType, params->width, params->height,
           cycleNum, params->testIterations);
 
     // 1. 创建解码器
@@ -473,7 +470,7 @@ static bool test_decoder_cycle(TestParams *params, int cycleNum, int *elapsedMs)
 
     for (int i = 0; i < maxFrames && g_running; i++) {
         // 提交输入缓冲区
-        ssize_t index = AMediaCodec_dequeueInputBuffer(codec, 5000000); // 5秒超时
+        ssize_t index = AMediaCodec_dequeueInputBuffer(codec, 5000000); // 5 秒超时
         if (index >= 0) {
             size_t bufferSize = 0;
             uint8_t *buffer = AMediaCodec_getInputBuffer(codec, (size_t)index, &bufferSize);
@@ -641,12 +638,9 @@ int main(int argc, char *argv[]) {
     memset(&params, 0, sizeof(params));
 
     // 默认参数
-    params.codecName = "OMX.rk.video_decoder.avc";
     params.mimeType = "video/avc";
     params.width = 1920;
     params.height = 1080;
-    params.width_cif = 352;
-    params.height_cif = 288;
     params.fps = 30;
     params.testIterations = 100;
     params.releaseDelayMs = 10;
@@ -660,11 +654,6 @@ int main(int argc, char *argv[]) {
         switch (opt) {
             case 'c':
                 params.mimeType = optarg;
-                if (strcmp(optarg, "video/hevc") == 0) {
-                    params.codecName = "OMX.rk.video_decoder.hevc";
-                } else {
-                    params.codecName = "OMX.rk.video_decoder.avc";
-                }
                 break;
             case 'w':
                 params.width = atoi(optarg);
@@ -697,10 +686,8 @@ int main(int argc, char *argv[]) {
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
 
-    // NDK 不需要 Binder 初始化
-
     ALOGI("========== Decoder Stress Test Started ==========");
-    ALOGI("Codec: %s (%s)", params.codecName, params.mimeType);
+    ALOGI("Codec: %s", params.mimeType);
     ALOGI("Resolution: %dx%d", params.width, params.height);
     ALOGI("Iterations: %d", params.testIterations);
     ALOGI("Threads: %d", numThreads);
@@ -774,5 +761,4 @@ int main(int argc, char *argv[]) {
         ALOGI("\n!!! TEST PASSED: All cycles completed successfully !!!");
         return 0;
     }
-    // vector 自动释放内存，无需手动 delete
 }
