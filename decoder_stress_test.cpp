@@ -21,6 +21,8 @@
 #include <pthread.h>
 #include <signal.h>
 #include <vector>
+#include <future>
+#include <functional>
 
 #define LOG_TAG "DecoderStressTest"
 #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -32,6 +34,57 @@ static volatile bool g_running = true;
 static volatile int g_testCount = 0;
 static volatile int g_errorCount = 0;
 static volatile int g_timeoutCount = 0;
+
+// API 超时配置 (毫秒)
+static int g_apiTimeoutMs = 10000;  // 默认 10 秒超时
+
+// 超时保护结果
+typedef struct {
+    bool timedOut;          // 是否超时
+    media_status_t status;  // API 返回状态
+} TimeoutResult;
+
+// 带超时保护的 API 调用包装
+template<typename Func>
+static TimeoutResult call_with_timeout(Func func, int timeoutMs) {
+    TimeoutResult result;
+    result.timedOut = false;
+    result.status = AMEDIA_OK;
+
+    std::future<media_status_t> future = std::async(std::launch::async, func);
+
+    std::future_status status = future.wait_for(std::chrono::milliseconds(timeoutMs));
+
+    if (status == std::future_status::timeout) {
+        result.timedOut = true;
+        ALOGE("API call timed out after %d ms", timeoutMs);
+    } else {
+        result.status = future.get();
+    }
+
+    return result;
+}
+
+// 带超时保护的 AMediaCodec_start
+static TimeoutResult codec_start_with_timeout(AMediaCodec *codec, int timeoutMs) {
+    return call_with_timeout([codec]() {
+        return AMediaCodec_start(codec);
+    }, timeoutMs);
+}
+
+// 带超时保护的 AMediaCodec_stop
+static TimeoutResult codec_stop_with_timeout(AMediaCodec *codec, int timeoutMs) {
+    return call_with_timeout([codec]() {
+        return AMediaCodec_stop(codec);
+    }, timeoutMs);
+}
+
+// 带超时保护的 AMediaCodec_delete
+static TimeoutResult codec_delete_with_timeout(AMediaCodec *codec, int timeoutMs) {
+    return call_with_timeout([codec]() {
+        return AMediaCodec_delete(codec);
+    }, timeoutMs);
+}
 
 // 信号处理
 void signal_handler(int sig) {
@@ -68,27 +121,237 @@ typedef struct {
     int timeoutCount;
 } ThreadParams;
 
+// H.264 NALU 类型定义
+#define NALU_TYPE_SLICE    0x01  // Non-IDR slice
+#define NALU_TYPE_IDR      0x05  // IDR slice
+#define NALU_TYPE_SEI      0x06  // Supplemental Enhancement Information
+#define NALU_TYPE_SPS      0x07  // Sequence Parameter Set
+#define NALU_TYPE_PPS      0x08  // Picture Parameter Set
+
+// H.265 (HEVC) NALU 类型定义
+#define HEVC_NALU_TYPE_VPS    32  // Video Parameter Set
+#define HEVC_NALU_TYPE_SPS    33  // Sequence Parameter Set
+#define HEVC_NALU_TYPE_PPS    34  // Picture Parameter Set
+#define HEVC_NALU_TYPE_IDR    19  // IDR_W_RADL
+#define HEVC_NALU_TYPE_P      1   // TRAIL_R (trailing picture)
+
+// 帧类型定义
+typedef enum {
+    FRAME_TYPE_VPS = 0,  // H.265 VPS
+    FRAME_TYPE_SPS,
+    FRAME_TYPE_PPS,
+    FRAME_TYPE_IDR,
+    FRAME_TYPE_P
+} FrameType;
+
 // 创建输入缓冲区(模拟 H.264 帧)
-static void create_test_h264_frame(uint8_t *data, size_t size, int frameNum) {
+static void create_test_h264_frame(uint8_t *data, size_t size, int frameNum, FrameType frameType) {
     memset(data, 0, size);
 
-    // 简单的 H.264 NALU 头
+    if (size < 5) {
+        return;
+    }
+
     // Start code: 0x00 0x00 0x00 0x01
-    if (size >= 4) {
-        data[0] = 0x00;
-        data[1] = 0x00;
-        data[2] = 0x00;
-        data[3] = 0x01;
+    data[0] = 0x00;
+    data[1] = 0x00;
+    data[2] = 0x00;
+    data[3] = 0x01;
+
+    size_t headerSize = 4;
+
+    switch (frameType) {
+        case FRAME_TYPE_SPS: {
+            // SPS NALU (type 0x07)
+            // 生成一个简化的 SPS，基于指定的分辨率
+            // profile_idc=66 (Baseline), level_idc=30
+            data[4] = (NALU_TYPE_SPS << 1) | 0x00;  // forbidden_zero_bit=0, nal_ref_idc=0, nal_unit_type=7
+            headerSize = 5;
+
+            // 简化的 SPS 数据 (实际解码器可能需要更精确的数据)
+            // profile_idc (Baseline = 66)
+            if (size > 5) data[5] = 0x42;  // Baseline profile
+            // constraint_set flags
+            if (size > 6) data[6] = 0x80;
+            // level_idc (3.0 = 30)
+            if (size > 7) data[7] = 0x1E;
+
+            // 填充剩余数据
+            for (size_t i = 8; i < size; i++) {
+                data[i] = (uint8_t)(i % 256);
+            }
+            break;
+        }
+
+        case FRAME_TYPE_PPS: {
+            // PPS NALU (type 0x08)
+            data[4] = (NALU_TYPE_PPS << 1) | 0x00;  // forbidden_zero_bit=0, nal_ref_idc=0, nal_unit_type=8
+            headerSize = 5;
+
+            // 填充剩余数据
+            for (size_t i = 5; i < size; i++) {
+                data[i] = (uint8_t)(i % 256);
+            }
+            break;
+        }
+
+        case FRAME_TYPE_IDR: {
+            // IDR Frame (I-frame, type 0x05)
+            // nal_ref_idc=3 (重要的参考帧)
+            data[4] = (NALU_TYPE_IDR << 1) | 0x03;  // forbidden_zero_bit=0, nal_ref_idc=3, nal_unit_type=5
+            headerSize = 5;
+
+            // 简化的 slice header
+            // first_mb_in_slice=0, slice_type=7 (I slice)
+            if (size > 5) {
+                data[5] = 0x88;  // first_mb_in_slice=0, slice_type=I
+                data[6] = 0x80;  // pps_id=0
+            }
+
+            // 填充模拟的宏块数据
+            for (size_t i = 7; i < size; i++) {
+                data[i] = (uint8_t)((i + frameNum) % 256);
+            }
+            break;
+        }
+
+        case FRAME_TYPE_P: {
+            // P Frame (type 0x01)
+            data[4] = (NALU_TYPE_SLICE << 1) | 0x02;  // forbidden_zero_bit=0, nal_ref_idc=1, nal_unit_type=1
+            headerSize = 5;
+
+            // 简化的 slice header
+            if (size > 5) {
+                data[5] = 0x88;  // first_mb_in_slice=0, slice_type=P
+                data[6] = 0x80;  // pps_id=0
+            }
+
+            // 填充模拟的宏块数据
+            for (size_t i = 7; i < size; i++) {
+                data[i] = (uint8_t)((i + frameNum) % 256);
+            }
+            break;
+        }
+
+        case FRAME_TYPE_VPS:
+        default: {
+            // H.264 没有 VPS，对于未知类型，生成 P 帧数据
+            data[4] = (NALU_TYPE_SLICE << 1) | 0x02;
+            headerSize = 5;
+            for (size_t i = 5; i < size; i++) {
+                data[i] = (uint8_t)(i % 256);
+            }
+            break;
+        }
+    }
+}
+
+// 保留旧函数签名以兼容
+static void create_test_h264_frame(uint8_t *data, size_t size, int frameNum) {
+    // 默认生成 P 帧
+    FrameType frameType = (frameNum == 0) ? FRAME_TYPE_IDR : FRAME_TYPE_P;
+    create_test_h264_frame(data, size, frameNum, frameType);
+}
+
+// 创建 H.265 (HEVC) 测试帧
+static void create_test_hevc_frame(uint8_t *data, size_t size, int frameNum, FrameType frameType) {
+    memset(data, 0, size);
+
+    if (size < 6) {
+        return;
     }
 
-    // P-frame NALU type
-    if (size >= 5) {
-        data[4] = 0x21; // P-frame
-    }
+    // Start code: 0x00 0x00 0x00 0x01
+    data[0] = 0x00;
+    data[1] = 0x00;
+    data[2] = 0x00;
+    data[3] = 0x01;
 
-    // 填充一些模拟数据
-    for (size_t i = 5; i < size; i++) {
-        data[i] = (uint8_t)(i % 256);
+    // H.265 NALU Header: 2 字节
+    // Byte 1: forbidden_zero_bit(1) + nal_unit_type(6) + nuh_layer_id_hi(1)
+    // Byte 2: nuh_layer_id_lo(5) + nuh_temporal_id_plus1(3)
+
+    switch (frameType) {
+        case FRAME_TYPE_VPS: {
+            // VPS NALU (type 32)
+            // forbidden_zero_bit=0, nal_unit_type=32, nuh_layer_id=0, nuh_temporal_id_plus1=1
+            data[4] = (HEVC_NALU_TYPE_VPS << 1);  // type=32, layer_id hi bit=0
+            data[5] = 0x01;  // layer_id lo=0, temporal_id_plus1=1
+
+            // 填充 VPS 数据
+            if (size > 6) data[6] = 0x0C;  // vps_video_parameter_set_id=0, vps_max_layers=1
+            if (size > 7) data[7] = 0x01;  // vps_max_sub_layers=1
+            for (size_t i = 8; i < size; i++) {
+                data[i] = (uint8_t)(i % 256);
+            }
+            break;
+        }
+
+        case FRAME_TYPE_SPS: {
+            // SPS NALU (type 33)
+            data[4] = (HEVC_NALU_TYPE_SPS << 1);
+            data[5] = 0x01;
+
+            // 填充 SPS 数据
+            if (size > 6) data[6] = 0x01;  // sps_video_parameter_set_id=0
+            if (size > 7) data[7] = 0x01;  // sps_max_sub_layers=1
+            for (size_t i = 8; i < size; i++) {
+                data[i] = (uint8_t)(i % 256);
+            }
+            break;
+        }
+
+        case FRAME_TYPE_PPS: {
+            // PPS NALU (type 34)
+            data[4] = (HEVC_NALU_TYPE_PPS << 1);
+            data[5] = 0x01;
+
+            // 填充 PPS 数据
+            for (size_t i = 6; i < size; i++) {
+                data[i] = (uint8_t)(i % 256);
+            }
+            break;
+        }
+
+        case FRAME_TYPE_IDR: {
+            // IDR Frame (type 19)
+            data[4] = (HEVC_NALU_TYPE_IDR << 1) | 0x01;  // type=19, layer_id hi=0
+            data[5] = 0x01;  // layer_id lo=0, temporal_id_plus1=1
+
+            // 填充 slice 数据
+            if (size > 6) {
+                data[6] = 0x80;  // slice_segment_address
+            }
+            for (size_t i = 7; i < size; i++) {
+                data[i] = (uint8_t)((i + frameNum) % 256);
+            }
+            break;
+        }
+
+        case FRAME_TYPE_P: {
+            // P Frame (type 1 - TRAIL_R)
+            data[4] = (HEVC_NALU_TYPE_P << 1) | 0x01;  // type=1, layer_id hi=0
+            data[5] = 0x01;  // layer_id lo=0, temporal_id_plus1=1
+
+            // 填充 slice 数据
+            if (size > 6) {
+                data[6] = 0x80;
+            }
+            for (size_t i = 7; i < size; i++) {
+                data[i] = (uint8_t)((i + frameNum) % 256);
+            }
+            break;
+        }
+    }
+}
+
+// 统一的帧创建入口，根据 mimeType 选择 H.264 或 H.265 格式
+static void create_test_frame(const char *mimeType, uint8_t *data, size_t size,
+                              int frameNum, FrameType frameType) {
+    if (mimeType != NULL && strcmp(mimeType, "video/hevc") == 0) {
+        create_test_hevc_frame(data, size, frameNum, frameType);
+    } else {
+        create_test_h264_frame(data, size, frameNum, frameType);
     }
 }
 
@@ -145,19 +408,66 @@ static bool test_decoder_cycle(TestParams *params, int cycleNum, int *elapsedMs)
 
     ALOGI("Codec configured successfully");
 
-    // 3. 启动解码器
-    ALOGI("[3] Starting decoder");
-    err = AMediaCodec_start(codec);
-    if (err != AMEDIA_OK) {
-        ALOGE("Failed to start codec: %d", err);
+    // 3. 启动解码器 (带超时保护)
+    ALOGI("[3] Starting decoder (timeout: %d ms)", g_apiTimeoutMs);
+    TimeoutResult startResult = codec_start_with_timeout(codec, g_apiTimeoutMs);
+    if (startResult.timedOut) {
+        ALOGE("!!! START TIMEOUT: AMediaCodec_start timed out after %d ms !!!", g_apiTimeoutMs);
+        // 超时时不应该继续操作，直接返回失败
+        // 注意：此时 codec 可能处于不确定状态，无法安全释放
+        return false;
+    }
+    if (startResult.status != AMEDIA_OK) {
+        ALOGE("Failed to start codec: %d", startResult.status);
         AMediaCodec_delete(codec);
         return false;
     }
 
     ALOGI("Codec started successfully");
 
-    // 4. 模拟解码几帧
-    ALOGI("[4] Simulating decoding");
+    // 4. 先发送配置数据 (VPS/SPS/PPS)
+    ALOGI("[4] Sending configuration data");
+
+    // 发送 VPS (仅 H.265)
+    if (params->mimeType != NULL && strcmp(params->mimeType, "video/hevc") == 0) {
+        ssize_t vpsIndex = AMediaCodec_dequeueInputBuffer(codec, 5000000);
+        if (vpsIndex >= 0) {
+            size_t bufferSize = 0;
+            uint8_t *buffer = AMediaCodec_getInputBuffer(codec, (size_t)vpsIndex, &bufferSize);
+            if (buffer != NULL) {
+                create_test_frame(params->mimeType, buffer, bufferSize, 0, FRAME_TYPE_VPS);
+                AMediaCodec_queueInputBuffer(codec, (size_t)vpsIndex, 0, bufferSize, 0, 0);
+                ALOGI("VPS data sent");
+            }
+        }
+    }
+
+    // 发送 SPS
+    ssize_t spsIndex = AMediaCodec_dequeueInputBuffer(codec, 5000000);
+    if (spsIndex >= 0) {
+        size_t bufferSize = 0;
+        uint8_t *buffer = AMediaCodec_getInputBuffer(codec, (size_t)spsIndex, &bufferSize);
+        if (buffer != NULL) {
+            create_test_frame(params->mimeType, buffer, bufferSize, 0, FRAME_TYPE_SPS);
+            AMediaCodec_queueInputBuffer(codec, (size_t)spsIndex, 0, bufferSize, 0, 0);
+            ALOGI("SPS data sent");
+        }
+    }
+
+    // 发送 PPS
+    ssize_t ppsIndex = AMediaCodec_dequeueInputBuffer(codec, 5000000);
+    if (ppsIndex >= 0) {
+        size_t bufferSize = 0;
+        uint8_t *buffer = AMediaCodec_getInputBuffer(codec, (size_t)ppsIndex, &bufferSize);
+        if (buffer != NULL) {
+            create_test_frame(params->mimeType, buffer, bufferSize, 0, FRAME_TYPE_PPS);
+            AMediaCodec_queueInputBuffer(codec, (size_t)ppsIndex, 0, bufferSize, 0, 0);
+            ALOGI("PPS data sent");
+        }
+    }
+
+    // 5. 模拟解码几帧
+    ALOGI("[5] Simulating decoding");
     int frameCount = 0;
     int maxFrames = 10;
 
@@ -176,7 +486,9 @@ static bool test_decoder_cycle(TestParams *params, int cycleNum, int *elapsedMs)
             size_t size = bufferSize;
             int64_t presentationTimeUs = i * 1000000 / params->fps;
 
-            create_test_h264_frame(buffer, bufferSize, i);
+            // 第一帧使用 IDR，其余使用 P 帧
+            FrameType frameType = (i == 0) ? FRAME_TYPE_IDR : FRAME_TYPE_P;
+            create_test_frame(params->mimeType, buffer, bufferSize, i, frameType);
 
             err = AMediaCodec_queueInputBuffer(codec, (size_t)index, offset, size, presentationTimeUs, 0);
             if (err != AMEDIA_OK) {
@@ -211,20 +523,33 @@ static bool test_decoder_cycle(TestParams *params, int cycleNum, int *elapsedMs)
 
     ALOGI("Decoded %d frames", frameCount);
 
-    // 5. 停止解码器
-    ALOGI("[5] Stopping decoder");
-    err = AMediaCodec_stop(codec);
-    if (err != AMEDIA_OK) {
-        ALOGE("Failed to stop codec: %d", err);
+    // 6. 停止解码器 (带超时保护)
+    ALOGI("[6] Stopping decoder (timeout: %d ms)", g_apiTimeoutMs);
+    TimeoutResult stopResult = codec_stop_with_timeout(codec, g_apiTimeoutMs);
+    if (stopResult.timedOut) {
+        ALOGE("!!! STOP TIMEOUT: AMediaCodec_stop timed out after %d ms !!!", g_apiTimeoutMs);
+        // 超时时无法安全继续，直接返回失败
+        // 注意：codec 可能处于不确定状态
+        *elapsedMs = (int)(get_time_ms() - startTime);
+        return false;
+    }
+    if (stopResult.status != AMEDIA_OK) {
+        ALOGE("Failed to stop codec: %d", stopResult.status);
     }
 
     ALOGI("Codec stopped");
 
-    // 6. 释放解码器
-    ALOGI("[6] Releasing decoder");
-    err = AMediaCodec_delete(codec);
-    if (err != AMEDIA_OK) {
-        ALOGE("Failed to delete codec: %d", err);
+    // 7. 释放解码器 (带超时保护)
+    ALOGI("[7] Releasing decoder (timeout: %d ms)", g_apiTimeoutMs);
+    TimeoutResult deleteResult = codec_delete_with_timeout(codec, g_apiTimeoutMs);
+    if (deleteResult.timedOut) {
+        ALOGE("!!! DELETE TIMEOUT: AMediaCodec_delete timed out after %d ms !!!", g_apiTimeoutMs);
+        // 超时时 codec 可能泄漏，但测试程序需要继续
+        *elapsedMs = (int)(get_time_ms() - startTime);
+        return false;
+    }
+    if (deleteResult.status != AMEDIA_OK) {
+        ALOGE("Failed to delete codec: %d", deleteResult.status);
     } else {
         ALOGI("Codec released");
     }
@@ -297,6 +622,7 @@ static void print_usage(const char *prog) {
     printf("  -i <iterations>  Test iterations (default: 100)\n");
     printf("  -t <threads>     Number of threads (default: 1)\n");
     printf("  -d <delay>       Delay between cycles in ms (default: 10)\n");
+    printf("  -o <timeout>     API timeout in ms (default: 10000)\n");
     printf("  -v <level>       Verbosity level (0-2, default: 1)\n");
     printf("\nExamples:\n");
     printf("  # Basic test\n");
@@ -305,6 +631,8 @@ static void print_usage(const char *prog) {
     printf("  %s -c video/avc -i 200 -t 3 -d 5\n", prog);
     printf("\n  # Quick test with fast switching\n");
     printf("  %s -c video/avc -i 1000 -d 2\n", prog);
+    printf("\n  # Test with custom API timeout (5 seconds)\n");
+    printf("  %s -c video/avc -i 50 -o 5000\n", prog);
     printf("\n");
 }
 
@@ -328,7 +656,7 @@ int main(int argc, char *argv[]) {
 
     // 解析命令行参数
     int opt;
-    while ((opt = getopt(argc, argv, "c:w:h:i:t:d:v:")) != -1) {
+    while ((opt = getopt(argc, argv, "c:w:h:i:t:d:o:v:")) != -1) {
         switch (opt) {
             case 'c':
                 params.mimeType = optarg;
@@ -353,6 +681,9 @@ int main(int argc, char *argv[]) {
             case 'd':
                 params.releaseDelayMs = atoi(optarg);
                 break;
+            case 'o':
+                g_apiTimeoutMs = atoi(optarg);
+                break;
             case 'v':
                 verbosity = atoi(optarg);
                 break;
@@ -376,9 +707,9 @@ int main(int argc, char *argv[]) {
     ALOGI("Delay: %d ms", params.releaseDelayMs);
     ALOGI("==========================================\n");
 
-    // 创建测试线程
-    pthread_t *threads = new pthread_t[numThreads];
-    ThreadParams *threadParams = new ThreadParams[numThreads];
+    // 创建测试线程 (使用 vector 自动管理内存)
+    std::vector<pthread_t> threads(numThreads);
+    std::vector<ThreadParams> threadParams(numThreads);
 
     for (int i = 0; i < numThreads; i++) {
         threadParams[i].threadId = i;
@@ -443,7 +774,5 @@ int main(int argc, char *argv[]) {
         ALOGI("\n!!! TEST PASSED: All cycles completed successfully !!!");
         return 0;
     }
-
-    delete[] threads;
-    delete[] threadParams;
+    // vector 自动释放内存，无需手动 delete
 }
