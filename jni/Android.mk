@@ -18,6 +18,7 @@ include $(CLEAR_VARS)
 
 # 源文件列表
 LOCAL_SRC_FILES := \
+    ../src/logger.cpp \
     ../src/bit_writer.cpp \
     ../src/nalu_generator_h264.cpp \
     ../src/nalu_generator_hevc.cpp \

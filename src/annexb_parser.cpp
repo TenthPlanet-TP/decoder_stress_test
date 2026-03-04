@@ -3,14 +3,11 @@
  */
 
 #include "annexb_parser.h"
-#include <android/log.h>
+#include "decoder_context.h"
+#include "logger.h"
 #include <algorithm>
 
 #define LOG_TAG "AnnexBParser"
-#define ALOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
-#define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-#define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
-#define ALOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 
 namespace decoder_stress_test {
 
@@ -55,6 +52,8 @@ bool AnnexBParser::init(const char* filePath, bool isHevc) {
 // ============================================================================
 void AnnexBParser::close() {
     if (file_ != nullptr) {
+        ALOGI("Closing file parser, total frames read: %d, file loops: %d",
+              totalFramesRead_, fileLoopCount_);
         std::fclose(file_);
         file_ = nullptr;
     }
@@ -77,7 +76,7 @@ bool AnnexBParser::reset() {
     fileLoopCount_++;
     hasError_ = false;
 
-    ALOGI("File parser reset, loop count: %d", fileLoopCount_);
+    ALOGD("File parser reset, loop count: %d", fileLoopCount_);
     return true;
 }
 
@@ -162,7 +161,7 @@ bool AnnexBParser::refillBuffer() {
 
     if (bytesRead == 0) {
         if (std::feof(file_)) {
-            ALOGI("EOF reached, reopening file (loop %d)", fileLoopCount_ + 1);
+            ALOGD("EOF reached, reopening file (loop %d)", fileLoopCount_ + 1);
             std::fclose(file_);
             file_ = std::fopen(filePath_.c_str(), "rb");
             if (file_ == nullptr) {
@@ -279,7 +278,7 @@ bool AnnexBParser::parseNextNalu(NaluUnit* outNalu) {
 
         if (!alreadyCached) {
             configNalus_.push_back(*outNalu);
-            ALOGI("Cached config NALU: type=%d, size=%zu",
+            ALOGD("Cached config NALU: type=%d, size=%zu",
                   outNalu->nalUnitType, outNalu->data.size());
         }
     } else {
@@ -303,7 +302,7 @@ bool AnnexBParser::prescanForConfig(int maxScan) {
         scanCount++;
 
         if (hasRequiredConfig()) {
-            ALOGI("Config NALUs found after scanning %d NALUs", scanCount);
+            ALOGD("Config NALUs found after scanning %d NALUs", scanCount);
             return true;
         }
     }

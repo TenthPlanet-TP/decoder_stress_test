@@ -9,6 +9,7 @@
 #include "test_params.h"
 #include "annexb_parser.h"
 #include "nalu_types.h"
+#include "logger.h"
 #include <media/NdkMediaCodec.h>
 #include <atomic>
 #include <mutex>
@@ -54,9 +55,6 @@ void* stressTestThread(void* arg);
 
 // 获取当前时间 (毫秒)
 int64_t getTimeMs();
-
-// 全局运行标志（外部可修改）
-extern volatile bool g_running;
 
 }  // namespace decoder_stress_test
 

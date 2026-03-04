@@ -4,22 +4,15 @@
 
 #include "decoder_context.h"
 #include "nalu_generator.h"
-#include <android/log.h>
+#include "logger.h"
 #include <sys/time.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <cstring>
 
 #define LOG_TAG "DecoderContext"
-#define ALOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
-#define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-#define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
-#define ALOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 
 namespace decoder_stress_test {
-
-// 全局运行标志
-volatile bool g_running = true;
 
 // ============================================================================
 // 时间工具
@@ -39,13 +32,13 @@ void* inputThreadFunc(void* arg) {
     TestParams* params = ctx->params;
     int maxFrames = 10;
 
-    ALOGI("[Input Thread] Starting, target frames: %d, source: %s",
+    ALOGD("[Input Thread] Starting, target frames: %d, source: %s",
           maxFrames, ctx->useFileSource ? "FILE" : "SYNTHETIC");
 
     for (int i = 0; i < maxFrames && g_running && !ctx->hasError.load(); i++) {
-        ALOGD(">>> [Input Thread] AMediaCodec_dequeueInputBuffer()");
+        ALOGV(">>> [Input Thread] AMediaCodec_dequeueInputBuffer()");
         ssize_t index = AMediaCodec_dequeueInputBuffer(codec, 5000000);
-        ALOGD("<<< [Input Thread] AMediaCodec_dequeueInputBuffer() - index=%zd", index);
+        ALOGV("<<< [Input Thread] AMediaCodec_dequeueInputBuffer() - index=%zd", index);
 
         if (index >= 0) {
             size_t bufferSize = 0;
@@ -66,7 +59,7 @@ void* inputThreadFunc(void* arg) {
                 while (retryCount < 10) {
                     if (ctx->fileParser->parseNextNalu(&nalu)) {
                         if (nalu.isConfig) {
-                            ALOGD("[Input Thread] Skipping config NALU in file mode: type=%d", nalu.nalUnitType);
+                            ALOGV("[Input Thread] Skipping config NALU in file mode: type=%d", nalu.nalUnitType);
                             retryCount++;
                             continue;
                         }
@@ -75,7 +68,7 @@ void* inputThreadFunc(void* arg) {
                             std::memcpy(buffer, nalu.data.data(), nalu.data.size());
                             actualSize = nalu.data.size();
                             presentationTimeUs = nalu.presentationTimeUs;
-                            ALOGD("[Input Thread] File NALU: type=%d, size=%zu",
+                            ALOGV("[Input Thread] File NALU: type=%d, size=%zu",
                                   nalu.nalUnitType, actualSize);
                         } else {
                             ALOGW("[Input Thread] NALU too large: %zu > %zu, skipping",
@@ -104,10 +97,10 @@ void* inputThreadFunc(void* arg) {
                                               params->width, params->height);
             }
 
-            ALOGD(">>> [Input Thread] AMediaCodec_queueInputBuffer()");
+            ALOGV(">>> [Input Thread] AMediaCodec_queueInputBuffer()");
             media_status_t err = AMediaCodec_queueInputBuffer(codec, static_cast<size_t>(index), 0, actualSize,
                                                                presentationTimeUs, 0);
-            ALOGD("<<< [Input Thread] AMediaCodec_queueInputBuffer() - status=%d", err);
+            ALOGV("<<< [Input Thread] AMediaCodec_queueInputBuffer() - status=%d", err);
 
             if (err != AMEDIA_OK) {
                 ALOGE("[Input Thread] Failed to queue input buffer: %d", err);
@@ -116,7 +109,7 @@ void* inputThreadFunc(void* arg) {
             }
 
             ctx->framesSubmitted++;
-            ALOGI("[Input Thread] Frame %d submitted, size: %zu (buffer: %zu)",
+            ALOGD("[Input Thread] Frame %d submitted, size: %zu (buffer: %zu)",
                   ctx->framesSubmitted.load(), actualSize, bufferSize);
 
         } else if (index == -EAGAIN) {
@@ -136,12 +129,12 @@ void* inputThreadFunc(void* arg) {
         if (index >= 0) {
             AMediaCodec_queueInputBuffer(codec, static_cast<size_t>(index), 0, 0, 0,
                                           AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
-            ALOGI("[Input Thread] EOS sent");
+            ALOGD("[Input Thread] EOS sent");
         }
     }
 
     ctx->inputDone = true;
-    ALOGI("[Input Thread] Finished, submitted %d frames", ctx->framesSubmitted.load());
+    ALOGD("[Input Thread] Finished, submitted %d frames", ctx->framesSubmitted.load());
     return nullptr;
 }
 
@@ -152,58 +145,58 @@ void* outputThreadFunc(void* arg) {
     DecoderContext* ctx = static_cast<DecoderContext*>(arg);
     AMediaCodec* codec = ctx->codec;
 
-    ALOGI("[Output Thread] Starting");
+    ALOGD("[Output Thread] Starting");
 
     while (g_running && !ctx->hasError.load()) {
         AMediaCodecBufferInfo info;
-        ALOGD(">>> [Output Thread] AMediaCodec_dequeueOutputBuffer()");
+        ALOGV(">>> [Output Thread] AMediaCodec_dequeueOutputBuffer()");
         ssize_t outIndex = AMediaCodec_dequeueOutputBuffer(codec, &info, 500000);
-        ALOGD("<<< [Output Thread] AMediaCodec_dequeueOutputBuffer() - index=%zd", outIndex);
+        ALOGV("<<< [Output Thread] AMediaCodec_dequeueOutputBuffer() - index=%zd", outIndex);
 
         if (outIndex >= 0) {
             if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
-                ALOGI("[Output Thread] Received EOS");
-                ALOGD(">>> [Output Thread] AMediaCodec_releaseOutputBuffer()");
+                ALOGD("[Output Thread] Received EOS");
+                ALOGV(">>> [Output Thread] AMediaCodec_releaseOutputBuffer()");
                 AMediaCodec_releaseOutputBuffer(codec, static_cast<size_t>(outIndex), false);
-                ALOGD("<<< [Output Thread] AMediaCodec_releaseOutputBuffer()");
+                ALOGV("<<< [Output Thread] AMediaCodec_releaseOutputBuffer()");
                 break;
             }
 
             ctx->framesReceived++;
-            ALOGI("[Output Thread] Frame %d received, size: %d, pts: %lld",
+            ALOGD("[Output Thread] Frame %d received, size: %d, pts: %lld",
                   ctx->framesReceived.load(), info.size, static_cast<long long>(info.presentationTimeUs));
 
-            ALOGD(">>> [Output Thread] AMediaCodec_releaseOutputBuffer()");
+            ALOGV(">>> [Output Thread] AMediaCodec_releaseOutputBuffer()");
             AMediaCodec_releaseOutputBuffer(codec, static_cast<size_t>(outIndex), false);
-            ALOGD("<<< [Output Thread] AMediaCodec_releaseOutputBuffer()");
+            ALOGV("<<< [Output Thread] AMediaCodec_releaseOutputBuffer()");
 
         } else if (outIndex == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
-            ALOGI("[Output Thread] Output format changed");
+            ALOGD("[Output Thread] Output format changed");
 
         } else if (outIndex == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
-            ALOGI("[Output Thread] Output buffers changed");
+            ALOGD("[Output Thread] Output buffers changed");
 
         } else if (outIndex == -EAGAIN || outIndex == -ETIMEDOUT) {
             if (ctx->inputDone.load()) {
                 int waitCount = 0;
                 while (waitCount < 20 && g_running) {
-                    ALOGD(">>> [Output Thread] AMediaCodec_dequeueOutputBuffer() (late)");
+                    ALOGV(">>> [Output Thread] AMediaCodec_dequeueOutputBuffer() (late)");
                     outIndex = AMediaCodec_dequeueOutputBuffer(codec, &info, 500000);
-                    ALOGD("<<< [Output Thread] AMediaCodec_dequeueOutputBuffer() (late) - index=%zd", outIndex);
+                    ALOGV("<<< [Output Thread] AMediaCodec_dequeueOutputBuffer() (late) - index=%zd", outIndex);
                     if (outIndex >= 0) {
                         if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
-                            ALOGI("[Output Thread] Received EOS (late)");
-                            ALOGD(">>> [Output Thread] AMediaCodec_releaseOutputBuffer() (late)");
+                            ALOGD("[Output Thread] Received EOS (late)");
+                            ALOGV(">>> [Output Thread] AMediaCodec_releaseOutputBuffer() (late)");
                             AMediaCodec_releaseOutputBuffer(codec, static_cast<size_t>(outIndex), false);
-                            ALOGD("<<< [Output Thread] AMediaCodec_releaseOutputBuffer() (late)");
+                            ALOGV("<<< [Output Thread] AMediaCodec_releaseOutputBuffer() (late)");
                             break;
                         }
                         ctx->framesReceived++;
-                        ALOGD(">>> [Output Thread] AMediaCodec_releaseOutputBuffer() (late)");
+                        ALOGV(">>> [Output Thread] AMediaCodec_releaseOutputBuffer() (late)");
                         AMediaCodec_releaseOutputBuffer(codec, static_cast<size_t>(outIndex), false);
-                        ALOGD("<<< [Output Thread] AMediaCodec_releaseOutputBuffer() (late)");
+                        ALOGV("<<< [Output Thread] AMediaCodec_releaseOutputBuffer() (late)");
                     } else if (outIndex == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
-                        ALOGI("[Output Thread] Output format changed (late)");
+                        ALOGD("[Output Thread] Output format changed (late)");
                     } else {
                         waitCount++;
                     }
@@ -216,7 +209,7 @@ void* outputThreadFunc(void* arg) {
     }
 
     ctx->outputDone = true;
-    ALOGI("[Output Thread] Finished, received %d frames", ctx->framesReceived.load());
+    ALOGD("[Output Thread] Finished, received %d frames", ctx->framesReceived.load());
     return nullptr;
 }
 
@@ -250,13 +243,13 @@ bool testDecoderCycle(TestParams* params, int cycleNum, int* elapsedMs,
     AMediaFormat* format = nullptr;
     media_status_t err;
 
-    ALOGI("========== Cycle %d ==========", cycleNum);
-    ALOGI("Codec: %s, Size: %dx%d, Iteration: %d, Source: %s",
+    ALOGD("========== Cycle %d ==========", cycleNum);
+    ALOGD("Codec: %s, Size: %dx%d, Iteration: %d, Source: %s",
           params->mimeType, params->width, params->height,
           cycleNum, useFileSource ? "FILE" : "SYNTHETIC");
 
     // 1. 创建解码器
-    ALOGI("[1] Creating decoder: %s", params->mimeType);
+    ALOGD("[1] Creating decoder: %s", params->mimeType);
     codec = AMediaCodec_createDecoderByType(params->mimeType);
     if (codec == nullptr) {
         ALOGE("Failed to create codec for %s", params->mimeType);
@@ -264,7 +257,7 @@ bool testDecoderCycle(TestParams* params, int cycleNum, int* elapsedMs,
     }
 
     // 2. 配置解码器
-    ALOGI("[2] Configuring decoder");
+    ALOGD("[2] Configuring decoder");
     format = AMediaFormat_new();
     if (format == nullptr) {
         ALOGE("Failed to create format");
@@ -292,10 +285,10 @@ bool testDecoderCycle(TestParams* params, int cycleNum, int* elapsedMs,
     }
 
     // 3. 启动解码器
-    ALOGI("[3] Starting decoder");
-    ALOGD(">>> AMediaCodec_start()");
+    ALOGD("[3] Starting decoder");
+    ALOGV(">>> AMediaCodec_start()");
     err = AMediaCodec_start(codec);
-    ALOGD("<<< AMediaCodec_start() - status=%d", err);
+    ALOGV("<<< AMediaCodec_start() - status=%d", err);
     if (err != AMEDIA_OK) {
         ALOGE("Failed to start codec: %d", err);
         AMediaCodec_delete(codec);
@@ -303,14 +296,14 @@ bool testDecoderCycle(TestParams* params, int cycleNum, int* elapsedMs,
     }
 
     // 4. 发送配置数据
-    ALOGI("[4] Sending configuration data");
+    ALOGD("[4] Sending configuration data");
 
     if (useFileSource && fileParser != nullptr) {
         // 文件模式
         const std::vector<NaluUnit>& configNalus = fileParser->getConfigNalus();
         for (const auto& nalu : configNalus) {
             if (sendConfigBuffer(codec, nalu.data.data(), nalu.data.size())) {
-                ALOGI("File config NALU sent: type=%d, size=%zu",
+                ALOGD("File config NALU sent: type=%d, size=%zu",
                       nalu.nalUnitType, nalu.data.size());
             }
         }
@@ -324,7 +317,7 @@ bool testDecoderCycle(TestParams* params, int cycleNum, int* elapsedMs,
             size_t vpsSize = createTestFrame(params->mimeType, vpsBuffer, sizeof(vpsBuffer),
                                               0, FRAME_TYPE_VPS, params->width, params->height);
             if (sendConfigBuffer(codec, vpsBuffer, vpsSize)) {
-                ALOGI("VPS data sent, size: %zu", vpsSize);
+                ALOGD("VPS data sent, size: %zu", vpsSize);
             }
         }
 
@@ -333,7 +326,7 @@ bool testDecoderCycle(TestParams* params, int cycleNum, int* elapsedMs,
         size_t spsSize = createTestFrame(params->mimeType, spsBuffer, sizeof(spsBuffer),
                                           0, FRAME_TYPE_SPS, params->width, params->height);
         if (sendConfigBuffer(codec, spsBuffer, spsSize)) {
-            ALOGI("SPS data sent, size: %zu", spsSize);
+            ALOGD("SPS data sent, size: %zu", spsSize);
         }
 
         // 发送 PPS
@@ -341,12 +334,12 @@ bool testDecoderCycle(TestParams* params, int cycleNum, int* elapsedMs,
         size_t ppsSize = createTestFrame(params->mimeType, ppsBuffer, sizeof(ppsBuffer),
                                           0, FRAME_TYPE_PPS, params->width, params->height);
         if (sendConfigBuffer(codec, ppsBuffer, ppsSize)) {
-            ALOGI("PPS data sent, size: %zu", ppsSize);
+            ALOGD("PPS data sent, size: %zu", ppsSize);
         }
     }
 
     // 5. 启动双线程解码
-    ALOGI("[5] Starting dual-thread decoding mode");
+    ALOGD("[5] Starting dual-thread decoding mode");
 
     DecoderContext ctx;
     ctx.codec = codec;
@@ -375,23 +368,23 @@ bool testDecoderCycle(TestParams* params, int cycleNum, int* elapsedMs,
         pthread_join(outputThread, nullptr);
     }
 
-    ALOGI("Decoding completed: submitted=%d, received=%d",
+    ALOGD("Decoding completed: submitted=%d, received=%d",
           ctx.framesSubmitted.load(), ctx.framesReceived.load());
 
     // 6. 停止解码器
-    ALOGI("[6] Stopping decoder");
-    ALOGD(">>> AMediaCodec_stop()");
+    ALOGD("[6] Stopping decoder");
+    ALOGV(">>> AMediaCodec_stop()");
     err = AMediaCodec_stop(codec);
-    ALOGD("<<< AMediaCodec_stop() - status=%d", err);
+    ALOGV("<<< AMediaCodec_stop() - status=%d", err);
     if (err != AMEDIA_OK) {
         ALOGE("Failed to stop codec: %d", err);
     }
 
     // 7. 释放解码器
-    ALOGI("[7] Releasing decoder");
-    ALOGD(">>> AMediaCodec_delete()");
+    ALOGD("[7] Releasing decoder");
+    ALOGV(">>> AMediaCodec_delete()");
     err = AMediaCodec_delete(codec);
-    ALOGD("<<< AMediaCodec_delete() - status=%d", err);
+    ALOGV("<<< AMediaCodec_delete() - status=%d", err);
     if (err != AMEDIA_OK) {
         ALOGE("Failed to delete codec: %d", err);
     }
@@ -399,7 +392,7 @@ bool testDecoderCycle(TestParams* params, int cycleNum, int* elapsedMs,
     int64_t endTime = getTimeMs();
     *elapsedMs = static_cast<int>(endTime - startTime);
 
-    ALOGI("========== Cycle %d completed in %d ms ==========", cycleNum, *elapsedMs);
+    ALOGD("========== Cycle %d completed in %d ms ==========", cycleNum, *elapsedMs);
     return true;
 }
 
@@ -410,7 +403,7 @@ void* stressTestThread(void* arg) {
     ThreadParams* threadParams = static_cast<ThreadParams*>(arg);
     TestParams* params = &threadParams->params;
 
-    ALOGI("Thread %d started", threadParams->threadId);
+    ALOGD("Thread %d started", threadParams->threadId);
 
     bool useFileSource = (params->inputFile != nullptr);
     AnnexBParser threadParser;
@@ -431,7 +424,7 @@ void* stressTestThread(void* arg) {
                 ALOGW("Thread %d: Required config NALUs not found in file", threadParams->threadId);
             }
 
-            ALOGI("Thread %d: File parser initialized, isHevc=%d", threadParams->threadId, isHevc);
+            ALOGD("Thread %d: File parser initialized, isHevc=%d", threadParams->threadId, isHevc);
         }
     }
 
@@ -446,7 +439,7 @@ void* stressTestThread(void* arg) {
 
         if (success) {
             threadParams->successCount++;
-            ALOGI("Thread %d: Cycle %d SUCCESS (%d ms)", threadParams->threadId, i, elapsedMs);
+            ALOGD("Thread %d: Cycle %d SUCCESS (%d ms)", threadParams->threadId, i, elapsedMs);
 
             if (elapsedMs > 5000) {
                 threadParams->timeoutCount++;
@@ -465,7 +458,7 @@ void* stressTestThread(void* arg) {
         }
 
         if (params->releaseDelayMs > 0) {
-            ALOGI("Thread %d: Delaying %d ms before next cycle",
+            ALOGD("Thread %d: Delaying %d ms before next cycle",
                   threadParams->threadId, params->releaseDelayMs);
             usleep(static_cast<useconds_t>(params->releaseDelayMs * 1000));
         }
@@ -475,7 +468,7 @@ void* stressTestThread(void* arg) {
         threadParser.close();
     }
 
-    ALOGI("Thread %d finished: Success=%d, Fail=%d, Timeout=%d",
+    ALOGD("Thread %d finished: Success=%d, Fail=%d, Timeout=%d",
           threadParams->threadId, threadParams->successCount,
           threadParams->failCount, threadParams->timeoutCount);
 

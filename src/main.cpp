@@ -8,11 +8,13 @@
  * 运行命令：
  * adb push ../libs/arm64-v8a/decoder_stress_test /data/local/tmp/
  * adb shell /data/local/tmp/decoder_stress_test -c video/avc -w 720 -h 1280 -i 1000 -t 2 -d 5
+ * adb shell /data/local/tmp/decoder_stress_test -f /sdcard/test.h264 -c video/avc -i 1000 -t 3 -d 5
+ * logcat -c && logcat -v color -s DecoderStressTest DecoderContext AnnexBParser
  */
 
 #include "decoder_context.h"
 #include "test_params.h"
-#include <android/log.h>
+#include "logger.h"
 #include <signal.h>
 #include <vector>
 #include <cstdio>
@@ -21,9 +23,6 @@
 #include <unistd.h>
 
 #define LOG_TAG "DecoderStressTest"
-#define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-#define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
-#define ALOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 
 using namespace decoder_stress_test;
 
@@ -100,7 +99,8 @@ int main(int argc, char* argv[]) {
     signal(SIGINT, signalHandler);
     signal(SIGTERM, signalHandler);
 
-    (void)verbosity;  // 暂未使用
+    // 设置日志等级
+    decoder_stress_test::g_verbosity = verbosity;
 
     ALOGI("========== Decoder Stress Test Started ==========");
     ALOGI("Codec: %s", params.mimeType);

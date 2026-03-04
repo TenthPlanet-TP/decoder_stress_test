@@ -1,44 +1,104 @@
 # CODEBUDDY.md
 
-## decoder_stress_test.cpp - 压力测试程序
+This file provides guidance to CodeBuddy Code when working with code in this repository.
 
-这个程序通过 MediaCodec 接口频繁创建、配置、启动、停止、释放解码器，模拟刷视频的场景。
+## 项目概述
 
-核心功能：
-- ✅ 频繁创建/释放解码器 (可配置迭代次数)
-- ✅ 支持多线程并发测试
-- ✅ 可调节切换速度 (延迟时间)
-- ✅ 支持 H.264 和 HEVC 编解码器
-- ✅ 支持不同分辨率 (720p/1080p/4K)
-- ✅ 详细的日志输出
-- ✅ 自动检测超时和失败
-- ✅ 统计成功率、失败率、超时率
+Android MediaCodec 解码器压力测试工具，用于复现 OMX IL 解码器卡死问题。通过高频创建/释放解码器模拟刷视频场景。
 
-关键特性：
-- 模拟真实的视频切换流程
-- 记录每次迭代的耗时
-- 检测连续失败 (可能是卡死)
-- 支持中断和信号处理
-
-## Building the Project
+## 构建命令
 
 ```bash
-export PATH=~/work/tools/Android/sdk/ndk/27.0.12077973/::$PATH
-cd jni
-ndk-build -j20
+# 设置 NDK 路径
+export PATH=~/work/tools/Android/sdk/ndk/27.0.12077973:$PATH
+
+# 构建
+cd jni && ndk-build -j20
+
+# 推送到设备
+adb push ../libs/arm64-v8a/decoder_stress_test /data/local/tmp/
 ```
 
-## 高强度测试：1000 次迭代，2 线程，5ms 延迟
+## 运行测试
+
+```bash
+# 基本测试 (H.264, 100 次迭代)
+adb shell /data/local/tmp/decoder_stress_test -c video/avc -i 100
+
+# 高强度测试 (1000 次, 2 线程, 5ms 延迟)
 adb shell /data/local/tmp/decoder_stress_test \
     -c video/avc \
     -i 1000 \
     -t 2 \
     -d 5
 
-## 测试说明 
-这个测试通过：
-- 高频切换 (可调至 5-10ms)
-- 并发压力 (多线程竞争)
-- 长时间运行 (1000+ 次迭代)
+# HEVC 测试
+adb shell /data/local/tmp/decoder_stress_test \
+    -c video/hevc \
+    -w 1920 -h 1080 \
+    -i 500
 
-最大化了触发死锁的概率。
+# 查看日志
+adb logcat -s DecoderStressTest
+```
+
+## 命令行参数
+
+| 参数 | 说明 | 默认值 |
+|------|------|--------|
+| `-c` | 编解码器 MIME 类型 | video/avc |
+| `-w` | 视频宽度 | 1920 |
+| `-h` | 视频高度 | 1080 |
+| `-i` | 测试迭代次数 | 100 |
+| `-t` | 并发线程数 | 1 |
+| `-d` | 周期间隔延迟 (ms) | 10 |
+| `-v` | 日志详细程度 (0-2) | 1 |
+
+## 架构
+
+```
+decoder_stress_test.cpp          # 主程序
+jni/
+├── Android.mk                   # NDK 构建配置
+└── Application.mk               # NDK 应用配置
+```
+
+### 核心组件
+
+**BitWriter 类** (`decoder_stress_test.cpp:76-146`)
+- 位级数据写入器
+- 支持 Exp-Golomb 编码 (ue/se)
+- 用于生成 H.264/H.265 NAL 单元
+
+**帧生成函数**
+- H.264: `generate_sps_h264`, `generate_pps_h264`, `generate_idr_slice_h264`
+- H.265: `generate_vps_hevc`, `generate_sps_hevc`, `generate_pps_hevc`, `generate_idr_slice_hevc`
+
+**双线程解码模式** (`decoder_stress_test.cpp:833-981`)
+- `input_thread_func`: 输入线程，提交帧数据到解码器
+- `output_thread_func`: 输出线程，从解码器获取解码结果
+
+**测试流程** (`test_decoder_cycle`, `decoder_stress_test.cpp:986-1158`)
+1. 创建解码器 (`AMediaCodec_createDecoderByType`)
+2. 配置解码器 (`AMediaCodec_configure`)
+3. 启动解码器 (`AMediaCodec_start`)
+4. 发送配置数据 (SPS/PPS/VPS)
+5. 双线程解码
+6. 停止解码器 (`AMediaCodec_stop`)
+7. 释放解码器 (`AMediaCodec_delete`)
+
+### NALU 类型定义
+
+```cpp
+// H.264
+NALU_TYPE_SLICE (0x01), NALU_TYPE_IDR (0x05), NALU_TYPE_SPS (0x07), NALU_TYPE_PPS (0x08)
+
+// H.265
+HEVC_NALU_TYPE_VPS (32), HEVC_NALU_TYPE_SPS (33), HEVC_NALU_TYPE_PPS (34), HEVC_NALU_TYPE_IDR (19)
+```
+
+## 依赖
+
+- Android NDK r27+
+- Android API 28+ (Android 9.0)
+- libmediandk, liblog
